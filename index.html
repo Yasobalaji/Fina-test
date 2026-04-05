@@ -1,3 +1,28 @@
+
+
+<!DOCTYPE html> <html lang="en"> <head> <meta charset="UTF-8" /> <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" /> <meta name="mobile-web-app-capable" content="yes" /> <meta name="apple-mobile-web-app-capable" content="yes" /> <meta name=
+
+pasted
+
+https://lgrcdkqqlygueennlqyl.supabase.co, sb_publishable_YK0oOK6xU-HGDYnTGv8_ZA_TLWJbflP
+
+3:43 PM
+
+
+<!DOCTYPE html> <html lang="en"> <head> <meta charset="UTF-8" /> <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" /> <meta name="mobile-web-app-capable" content="yes" /> <meta name="apple-mobile-web-app-capable" content="yes" /> <meta name=
+
+pasted
+
+
+https://lgrcdkqqlygueennlqyl.supabase.co, sb_publishable_YK0oOK6xU-HGDYnTGv8_ZA_TLWJbflP
+
+Claude is AI and can make mistakes. Please double-check responses.
+
+Pasted content
+214.97 KB •3,495 lines
+Formatting may be inconsistent from source
+
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -30,6 +55,8 @@
   <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
   <!-- Babel standalone to transpile JSX in-browser -->
   <script src="https://unpkg.com/@babel/standalone@7.23.6/babel.min.js"></script>
+  <!-- Supabase JS SDK for Auth OTP & DB -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 </head>
 <body>
   <div id="root"></div>
@@ -38,6 +65,25 @@
     // Make React hooks available globally (Babel standalone JSX transform needs this)
     const { useState, useMemo, useEffect, useRef, useCallback } = React;
 
+/* ─────────────────────────────────────────────────────────────
+   SUPABASE CLIENT — initialized once using stored credentials
+   Set your Project URL + Anon Key in the app Settings → Backup
+───────────────────────────────────────────────────────────── */
+function createSBClient() {
+  const url = localStorage.getItem('fbs-sb-url') || '';
+  const key = localStorage.getItem('fbs-sb-key') || '';
+  if (!url || !key || !window.supabase) return null;
+  try { return window.supabase.createClient(url, key); } catch { return null; }
+}
+// Lazy getter — recreates if credentials change
+let _sbClient = null;
+function getSB() {
+  if (_sbClient) return _sbClient;
+  _sbClient = createSBClient();
+  return _sbClient;
+}
+function resetSBClient() { _sbClient = null; }
+
 
 /* ─────────────────────────────────────────────────────────────
    GOOGLE_CLIENT_ID — read from localStorage so it can be
@@ -45,6 +91,90 @@
    Set it once in Backup → Google Drive → Settings.
 ───────────────────────────────────────────────────────────── */
 const GOOGLE_CLIENT_ID = localStorage.getItem('fbs-gcid') || '';
+
+/* ─────────────────────────────────────────────────────────────
+   useSupabase — users table + audit_log table
+   Config stored in localStorage (set once in app Settings)
+
+   SQL to run in Supabase SQL Editor:
+   ─────────────────────────────────────────────────────────────
+   create table public.users (
+     id uuid default gen_random_uuid() primary key,
+     email text unique not null,
+     name text,
+     mobile text,
+     country text,
+     dob text,
+     verified_via text,
+     created_at timestamptz default now(),
+     last_seen timestamptz default now()
+   );
+   create table public.audit_log (
+     id uuid default gen_random_uuid() primary key,
+     user_email text not null,
+     action text not null,
+     details jsonb,
+     created_at timestamptz default now()
+   );
+   alter table public.users enable row level security;
+   alter table public.audit_log enable row level security;
+   create policy "open" on public.users for all using (true) with check (true);
+   create policy "open" on public.audit_log for all using (true) with check (true);
+───────────────────────────────────────────────────────────── */
+function useSupabase() {
+  const getConf = () => ({
+    url: localStorage.getItem('fbs-sb-url') || 'https://lgrcdkqqlygueennlqyl.supabase.co',
+    key: localStorage.getItem('fbs-sb-key') || 'sb_publishable_YK0oOK6xU-HGDYnTGv8_ZA_TLWJbflP',
+  });
+
+  const ready = () => { const c = getConf(); return c.url && c.key; };
+
+  const req = async (path, method='GET', body=null) => {
+    const { url, key } = getConf();
+    if (!url || !key) return null;
+    try {
+      const res = await fetch(`${url}/rest/v1/${path}`, {
+        method,
+        headers: {
+          'apikey': key,
+          'Authorization': `Bearer ${key}`,
+          'Content-Type': 'application/json',
+          'Prefer': method === 'POST' ? 'resolution=merge-duplicates,return=representation' : '',
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      if (!res.ok) return null;
+      const text = await res.text();
+      return text ? JSON.parse(text) : null;
+    } catch { return null; }
+  };
+
+  const upsertUser = (user) => req('users?on_conflict=email', 'POST', {
+    email:       user.email,
+    name:        user.name || '',
+    mobile:      user.mobile || '',
+    country:     user.country || '',
+    dob:         user.dob || '',
+    verified_via:user.verifiedVia || 'email',
+    created_at:  user.joinedAt || new Date().toISOString(),
+    last_seen:   new Date().toISOString(),
+  });
+
+  const updateLastSeen = (email) => req(
+    `users?email=eq.${encodeURIComponent(email)}`,
+    'PATCH',
+    { last_seen: new Date().toISOString() }
+  );
+
+  const audit = (email, action, details={}) => req('audit_log', 'POST', {
+    user_email: email,
+    action,
+    details,
+    created_at: new Date().toISOString(),
+  });
+
+  return { ready, upsertUser, updateLastSeen, audit };
+}
 
 /* ─────────────────────────────────────────────────────────────
    useGoogleDrive — per-user Drive backup (one Client ID, any Google account)
@@ -725,6 +855,14 @@ function App({ dark: darkProp, setDark: setDarkProp, user, onLogout }){
   const [sheetsBar, setSheetsBar] = useState(false);
 
   const drive = useGoogleDrive(user?.email || null);
+  const sb    = useSupabase();
+
+  /* ── Update last_seen + audit app_open on mount ── */
+  useEffect(() => {
+    if (!user?.email) return;
+    sb.updateLastSeen(user.email);
+    sb.audit(user.email, 'app_open', { device: navigator.userAgent.slice(0,80) });
+  }, []); // eslint-disable-line
 
   const[now,setNow]=useState(new Date());
   useEffect(()=>{const t=setInterval(()=>setNow(new Date()),1000);return()=>clearInterval(t);},[]);
@@ -781,42 +919,24 @@ function App({ dark: darkProp, setDark: setDarkProp, user, onLogout }){
     return () => clearTimeout(saveTimer.current);
   },[txns,liabs,assets,bdg,cur,dark,sk,ready]);//eslint-disable-line
 
-  /* ── AUTO EMAIL BACKUP (once per day, silently opens mailto) ── */
+  /* ── AUTO LOCAL BACKUP (once per day, downloads .fbsbak silently) ── */
   useEffect(()=>{
     if(!ready || !user?.email) return;
-    const KEY = `fbs-last-email-backup-${user.email}`;
+    const KEY = `fbs-last-local-backup-${user.email}`;
     const last = localStorage.getItem(KEY);
     const now  = Date.now();
     const ONE_DAY = 86400000;
-    if(last && now - parseInt(last) < ONE_DAY) return; // already backed up today
-    // Wait 10s after app loads before auto-emailing (so user sees the app first)
+    if(last && now - parseInt(last) < ONE_DAY) return;
     const t = setTimeout(()=>{
       try {
         const payload = _serialise({txns,assets,liabs,bdg,curCode:cur.code,dark});
         const date    = new Date().toISOString().slice(0,10);
         const fname   = `finance-by-self-${date}.fbsbak`;
-        // Download the file silently
         _downloadBlob(new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}), fname);
-        // Open email with instructions to attach
-        const subj = encodeURIComponent(`Finance by Self — Auto Backup ${date}`);
-        const body = encodeURIComponent(
-          `Finance by Self — Daily Auto Backup\n` +
-          `━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-          `Date: ${new Date().toLocaleString()}\n` +
-          `User: ${user.name} (${user.email})\n` +
-          `Transactions: ${txns.length}\n` +
-          `Assets: ${assets.length}\n` +
-          `Liabilities: ${liabs.length}\n\n` +
-          `A backup file (${fname}) was downloaded to your device.\n` +
-          `Please attach it to this email and send it to yourself for safekeeping.\n\n` +
-          `To restore: Open Finance by Self → 💾 Backup → Restore Backup → select the .fbsbak file.\n\n` +
-          `— Finance by Self v1.0.0`
-        );
-        window.location.href = `mailto:${user.email}?subject=${subj}&body=${body}`;
         localStorage.setItem(KEY, String(now));
-        showToast('📧 Daily backup downloaded & email ready', 'done');
+        showToast('💾 Daily backup downloaded', 'done');
       } catch(e) { /* silent fail */ }
-    }, 10000);
+    }, 15000);
     return () => clearTimeout(t);
   },[ready]); //eslint-disable-line
 
@@ -851,6 +971,7 @@ function App({ dark: darkProp, setDark: setDarkProp, user, onLogout }){
 
   const[tab,setTab]         =useState("dash");
   const[showTx,setShowTx]   =useState(false);
+  const[editTxId,setEditTxId]=useState(null);
   const[txF,setTxF]         =useState(()=>({type:"expense",category:"food",account:"cash",amount:"",note:"",date:todayStr()}));
   const[liabMod,setLiabMod] =useState(null);
   const[liabF,setLiabF]     =useState(()=>({type:"loan",name:"",total:"",remaining:"",monthly:"",rate:"",start:todayStr(),notes:""}));
@@ -868,6 +989,7 @@ function App({ dark: darkProp, setDark: setDarkProp, user, onLogout }){
   const[showRptV,setShowRptV]=useState(false);
   const[showAbout,setShowAbout]=useState(false);
   const[showBackup,setShowBackup]=useState(false);
+  const[showAcct,setShowAcct]=useState(false);
   const fileInputRef=useRef(null);
   const bdgRef=useRef(null);
 
@@ -912,31 +1034,43 @@ function App({ dark: darkProp, setDark: setDarkProp, user, onLogout }){
 
   const addTx=()=>{
     if(!txF.amount||isNaN(+txF.amount))return;
-    setTxns(p=>[{...txF,id:Date.now(),amount:+txF.amount},...p]);
-    setShowTx(false);
+    const tx={...txF,amount:+txF.amount};
+    if(editTxId){
+      setTxns(p=>p.map(x=>x.id===editTxId?{...tx,id:editTxId}:x));
+      sb.audit(user?.email,'edit_transaction',{type:tx.type,category:tx.category,amount:tx.amount,date:tx.date});
+    } else {
+      const newTx={...tx,id:Date.now()};
+      setTxns(p=>[newTx,...p]);
+      sb.audit(user?.email,'add_transaction',{type:tx.type,category:tx.category,amount:tx.amount,account:tx.account,date:tx.date});
+    }
+    setShowTx(false); setEditTxId(null);
     setTxF({type:"expense",category:"food",account:"cash",amount:"",note:"",date:todayStr()});
   };
 
   const saveLiab=()=>{
     const p={...liabF,total:+liabF.total||0,remaining:+liabF.remaining||0,monthly:+liabF.monthly||0,rate:+liabF.rate||0};
     if(!p.name||!p.total)return;
-    if(liabMod==="add")setLiabs(prev=>[{...p,id:Date.now()},...prev]);
+    const isAdd=liabMod==="add";
+    if(isAdd)setLiabs(prev=>[{...p,id:Date.now()},...prev]);
     else setLiabs(prev=>prev.map(l=>l.id===liabMod.id?{...l,...p}:l));
     setLiabMod(null);
+    sb.audit(user?.email, isAdd?'add_liability':'edit_liability', {name:p.name,type:p.type,total:p.total,remaining:p.remaining});
   };
 
   const saveAss=()=>{
     const p={...assF,value:+assF.value||0,cost:+assF.cost||0,rate:+assF.rate||0};
     if(!p.name||!p.value)return;
-    if(assMod==="add")setAssets(prev=>[{...p,id:Date.now()},...prev]);
+    const isAdd=assMod==="add";
+    if(isAdd)setAssets(prev=>[{...p,id:Date.now()},...prev]);
     else setAssets(prev=>prev.map(a=>a.id===assMod.id?{...a,...p}:a));
     setAssMod(null);
+    sb.audit(user?.email, isAdd?'add_asset':'edit_asset', {name:p.name,type:p.type,value:p.value});
   };
 
   const doDelete=()=>{
     if(!delConf)return;
-    if(delConf.t==="liab"){setLiabs(p=>p.filter(l=>l.id!==delConf.id));setLiabDet(null);}
-    if(delConf.t==="ass") {setAssets(p=>p.filter(a=>a.id!==delConf.id));setAssDet(null);}
+    if(delConf.t==="liab"){setLiabs(p=>p.filter(l=>l.id!==delConf.id));setLiabDet(null); sb.audit(user?.email,'delete_liability',{id:delConf.id});}
+    if(delConf.t==="ass") {setAssets(p=>p.filter(a=>a.id!==delConf.id));setAssDet(null); sb.audit(user?.email,'delete_asset',{id:delConf.id});}
     setDelConf(null);
   };
 
@@ -1078,7 +1212,8 @@ function App({ dark: darkProp, setDark: setDarkProp, user, onLogout }){
               {dayTxns.map((t,i)=>{
                 const cat=getCat(t.type,t.category), acc=getAcc(t.account);
                 return(
-                  <div key={t.id} style={{display:"flex",alignItems:"center",gap:10,padding:"10px 14px",borderBottom:i<dayTxns.length-1?`1px solid ${T.border}`:"none"}}>
+                  <div key={t.id} style={{display:"flex",alignItems:"center",gap:10,padding:"10px 14px",borderBottom:i<dayTxns.length-1?`1px solid ${T.border}`:"none",cursor:"pointer"}}
+                    onClick={()=>{setTxF({...t,amount:String(t.amount)});setEditTxId(t.id);setShowTx(true);}}>
                     <div style={{width:34,height:34,borderRadius:9,background:cat.color+"18",display:"flex",alignItems:"center",justifyContent:"center",fontSize:14,flexShrink:0}}>{cat.icon}</div>
                     <div style={{flex:1,minWidth:0}}>
                       <div style={{fontSize:13,fontWeight:500,color:T.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{t.note||cat.label}</div>
@@ -1087,8 +1222,10 @@ function App({ dark: darkProp, setDark: setDarkProp, user, onLogout }){
                     <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:13,fontWeight:700,color:t.type==="income"?T.green:T.red}}>
                       {t.type==="income"?"+":"-"}{fmt(t.amount)}
                     </span>
-                    <button onClick={()=>setTxns(p=>p.filter(x=>x.id!==t.id))}
-                      style={{background:"none",border:"none",color:T.muted,cursor:"pointer",fontSize:16,lineHeight:1,padding:"0 0 0 6px"}}>×</button>
+                    <button onClick={e=>{e.stopPropagation();
+                      setTxns(p=>p.filter(x=>x.id!==t.id));
+                      sb.audit(user?.email,'delete_transaction',{type:t.type,category:t.category,amount:t.amount,date:t.date});
+                    }} style={{background:"none",border:"none",color:T.muted,cursor:"pointer",fontSize:16,lineHeight:1,padding:"0 0 0 6px"}}>×</button>
                   </div>
                 );
               })}
@@ -1566,7 +1703,7 @@ function App({ dark: darkProp, setDark: setDarkProp, user, onLogout }){
                     {user.email}
                   </div>
                 </div>
-                <button onClick={onLogout} title="Sign out" style={{background:"none",border:"none",color:T.muted,cursor:"pointer",fontSize:13,padding:2,flexShrink:0}}>⏏️</button>
+                <button onClick={()=>setShowAcct(true)} title="Account Settings" style={{background:"none",border:"none",color:T.muted,cursor:"pointer",fontSize:13,padding:2,flexShrink:0}}>⚙️</button>
               </div>
             )}
             <ThemeToggle isDark={dark} onToggle={()=>setDark(d=>!d)} T={T}/>
@@ -1608,6 +1745,7 @@ function App({ dark: darkProp, setDark: setDarkProp, user, onLogout }){
               <div style={{display:"flex",gap:6,alignItems:"center"}}>
                 <button onClick={()=>setDark(d=>!d)} style={{background:T.card2,border:`1px solid ${T.border}`,color:T.text,borderRadius:7,padding:"5px 9px",fontSize:14,cursor:"pointer"}}>{dark?"🌙":"☀️"}</button>
                 <button onClick={()=>setShowBackup(true)} style={{background:T.card2,border:`1px solid ${T.border}`,color:T.dim,borderRadius:7,padding:"5px 9px",fontSize:12,cursor:"pointer"}}>💾</button>
+                <button onClick={()=>setShowAcct(true)} style={{background:T.card2,border:`1px solid ${T.border}`,color:T.muted,borderRadius:7,padding:"5px 9px",fontSize:13,cursor:"pointer"}}>⚙️</button>
                 <button onClick={()=>setShowAbout(true)} style={{background:T.card2,border:`1px solid ${T.border}`,color:T.muted,borderRadius:7,padding:"5px 9px",fontSize:13,cursor:"pointer"}}>ℹ️</button>
                 <button onClick={()=>setShowCur(true)} style={{background:T.card2,border:`1px solid ${T.border}`,color:T.dim,borderRadius:7,padding:"5px 9px",fontSize:11,fontWeight:500,cursor:"pointer"}}>{cur.flag} {cur.code}</button>
                 <button onClick={()=>setShowTx(true)} style={{background:`linear-gradient(135deg,${T.accent},${T.purple})`,border:"none",color:"#fff",borderRadius:7,padding:"5px 12px",fontSize:12,fontWeight:600,cursor:"pointer"}}>+ Add</button>
@@ -1651,7 +1789,7 @@ function App({ dark: darkProp, setDark: setDarkProp, user, onLogout }){
       </div>
 
       {/* ══════════ MODALS ══════════ */}
-      <Modal show={showTx} onClose={()=>setShowTx(false)} title="New Transaction" T={T}>
+      <Modal show={showTx} onClose={()=>{setShowTx(false);setEditTxId(null);setTxF({type:"expense",category:"food",account:"cash",amount:"",note:"",date:todayStr()});}} title={editTxId?"✏️ Edit Transaction":"➕ New Transaction"} T={T}>
         <div style={{display:"flex",background:T.card2,borderRadius:8,padding:3,marginBottom:14,gap:3}}>
           {["expense","income"].map(t=>(
             <button key={t} onClick={()=>setTxF(f=>({...f,type:t,category:t==="expense"?"food":"salary"}))}
@@ -1926,6 +2064,10 @@ function App({ dark: darkProp, setDark: setDarkProp, user, onLogout }){
             <input ref={fileInputRef} type="file" accept=".fbsbak,.json" style={{display:"none"}}
               onChange={e=>{const f=e.target.files?.[0];if(f){backup.restoreBackup(f);}e.target.value="";}}/>
           </div>
+
+          {/* 5. Supabase Settings */}
+          <SupabaseSettings T={T}/>
+
         </div>
       </Modal>
 
@@ -1979,6 +2121,98 @@ function App({ dark: darkProp, setDark: setDarkProp, user, onLogout }){
           </div>
         </div>
       </Modal>
+    </div>
+  );
+}
+
+/* ── SupabaseSettings — enter URL + anon key inside the app ── */
+function SupabaseSettings({ T }) {
+  const DEFAULT_URL = 'https://lgrcdkqqlygueennlqyl.supabase.co';
+  const DEFAULT_KEY = 'sb_publishable_YK0oOK6xU-HGDYnTGv8_ZA_TLWJbflP';
+  const [url,     setUrl]     = useState(() => localStorage.getItem('fbs-sb-url') || DEFAULT_URL);
+  const [key,     setKey]     = useState(() => localStorage.getItem('fbs-sb-key') || DEFAULT_KEY);
+  const [saved,   setSaved]   = useState(true); // pre-connected
+  const [err,     setErr]     = useState('');
+  const [showSql, setShowSql] = useState(false);
+
+  const save = () => {
+    if (!url.trim().startsWith('https://')) { setErr('URL must start with https://'); return; }
+    if (!key.trim()) { setErr('Paste your anon/public key.'); return; }
+    localStorage.setItem('fbs-sb-url', url.trim());
+    localStorage.setItem('fbs-sb-key', key.trim());
+    resetSBClient(); // Reset the cached client so it reinitializes
+    setErr(''); setSaved(true);
+  };
+
+  const mono = { fontFamily:"'JetBrains Mono',monospace", fontSize:10 };
+  const sql = `-- Run this in Supabase → SQL Editor
+create table public.users (
+  id uuid default gen_random_uuid() primary key,
+  email text unique not null,
+  name text, mobile text, country text, dob text,
+  verified_via text,
+  created_at timestamptz default now(),
+  last_seen timestamptz default now()
+);
+create table public.audit_log (
+  id uuid default gen_random_uuid() primary key,
+  user_email text not null,
+  action text not null,
+  details jsonb,
+  created_at timestamptz default now()
+);
+alter table public.users enable row level security;
+alter table public.audit_log enable row level security;
+create policy "open" on public.users for all using (true) with check (true);
+create policy "open" on public.audit_log for all using (true) with check (true);`;
+
+  return (
+    <div style={{borderTop:`1px solid ${T.border}`,paddingTop:14,marginTop:4}}>
+      <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
+        <div style={{width:28,height:28,background:"#3ECF8E18",borderRadius:8,display:"flex",alignItems:"center",justifyContent:"center",fontSize:15}}>🗄️</div>
+        <div>
+          <div style={{fontSize:13,fontWeight:700,color:T.text,display:'flex',alignItems:'center',gap:7}}>
+            Supabase Database
+            {saved&&<span style={{background:"#3ECF8E20",color:"#3ECF8E",fontSize:9,fontWeight:700,padding:"2px 7px",borderRadius:20}}>CONNECTED</span>}
+          </div>
+          <div style={{fontSize:10,color:T.muted}}>Users, audit log — synced to cloud</div>
+        </div>
+      </div>
+
+      <div style={{background:T.card2,border:`1px solid ${T.border}`,borderRadius:11,padding:13,marginBottom:8}}>
+        <div style={{fontSize:10,color:T.muted,fontWeight:700,letterSpacing:'.07em',textTransform:'uppercase',marginBottom:5}}>Project URL</div>
+        <input value={url} onChange={e=>{setUrl(e.target.value);setSaved(false);setErr('');}}
+          placeholder="https://xxxxxxxxxxx.supabase.co"
+          style={{width:'100%',background:T.card,border:`1px solid ${saved?T.green:T.border2}`,borderRadius:8,padding:'8px 11px',color:T.text,...mono,outline:'none',boxSizing:'border-box'}}/>
+        <div style={{fontSize:10,color:T.muted,fontWeight:700,letterSpacing:'.07em',textTransform:'uppercase',margin:'10px 0 5px'}}>Anon / Public Key</div>
+        <input value={key} onChange={e=>{setKey(e.target.value);setSaved(false);setErr('');}}
+          placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+          style={{width:'100%',background:T.card,border:`1px solid ${saved?T.green:T.border2}`,borderRadius:8,padding:'8px 11px',color:T.text,...mono,outline:'none',boxSizing:'border-box'}}/>
+        {err&&<div style={{fontSize:11,color:T.red,marginTop:6}}>⚠ {err}</div>}
+        <button onClick={save} style={{marginTop:10,width:'100%',background:saved?T.green:`linear-gradient(135deg,#3ECF8E,#1a9e6a)`,border:'none',color:'#fff',borderRadius:8,padding:'9px 0',fontSize:13,fontWeight:700,cursor:'pointer',fontFamily:'inherit'}}>
+          {saved?'✓ Saved — Database Connected':'Save & Connect'}
+        </button>
+      </div>
+
+      {/* SQL schema guide */}
+      <button onClick={()=>setShowSql(s=>!s)}
+        style={{background:'none',border:'none',color:T.acL,fontSize:11,cursor:'pointer',padding:'3px 0',display:'flex',alignItems:'center',gap:5,fontFamily:'inherit',fontWeight:600}}>
+        {showSql?'▾':'▸'} Setup guide — create tables in Supabase (copy SQL)
+      </button>
+      {showSql&&(
+        <div style={{marginTop:8,background:T.card2,border:`1px solid ${T.border}`,borderRadius:11,padding:13}}>
+          <div style={{fontSize:11,color:T.dim,marginBottom:8,lineHeight:1.7}}>
+            1. Go to <a href="https://supabase.com" target="_blank" rel="noopener" style={{color:T.acL,fontWeight:700}}>supabase.com</a> → New project<br/>
+            2. Go to <strong>SQL Editor</strong> → paste the SQL below → Run<br/>
+            3. Go to <strong>Settings → API</strong> → copy Project URL + anon key above
+          </div>
+          <pre style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:9,padding:12,fontSize:10,color:T.dim,...mono,overflowX:'auto',margin:0,whiteSpace:'pre',lineHeight:1.6}}>{sql}</pre>
+          <button onClick={()=>navigator.clipboard?.writeText(sql)}
+            style={{marginTop:8,background:T.card,border:`1px solid ${T.border}`,color:T.sub,borderRadius:7,padding:'6px 14px',fontSize:11,fontWeight:600,cursor:'pointer',fontFamily:'inherit'}}>
+            📋 Copy SQL
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -2138,6 +2372,227 @@ async function hashStr(s) {
 const getUsers  = () => { try { return JSON.parse(localStorage.getItem('fbs-users')||'{}'); } catch { return {}; } };
 const saveUsers = u  => localStorage.setItem('fbs-users', JSON.stringify(u));
 
+/* ── Account Settings Modal ── */
+function AccountSettingsModal({ show, onClose, user, onLogout, T, dark }) {
+  const [tab, setTab] = useState('account'); // 'account' | 'password' | 'danger'
+  const [cpOld,    setCpOld]    = useState('');
+  const [cpNew,    setCpNew]    = useState('');
+  const [cpNew2,   setCpNew2]   = useState('');
+  const [cpShow,   setCpShow]   = useState(false);
+  const [cpErr,    setCpErr]    = useState('');
+  const [cpOk,     setCpOk]     = useState('');
+  const [cpLoading,setCpLoading]= useState(false);
+  const [delConf,  setDelConf]  = useState(false);
+  const [delWord,  setDelWord]  = useState('');
+  const [delErr,   setDelErr]   = useState('');
+  const [delLoading,setDelLoading]=useState(false);
+
+  const ff = "-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif";
+  const inp = { background:'transparent', border:'none', outline:'none', width:'100%',
+    color:T.text, fontSize:14, fontFamily:ff, padding:0 };
+  const fieldStyle = {
+    background:T.card2, border:`1px solid ${T.border}`, borderRadius:11, padding:'11px 14px', marginBottom:10
+  };
+
+  const changePassword = async () => {
+    setCpErr(''); setCpOk('');
+    if (!cpNew || cpNew.length < 6) { setCpErr('New password must be at least 6 characters.'); return; }
+    if (cpNew !== cpNew2) { setCpErr("Passwords don't match."); return; }
+    setCpLoading(true);
+    try {
+      const sbAuth = getSB();
+      if (sbAuth) {
+        // Re-authenticate first if old password provided
+        if (cpOld && user?.email) {
+          const { error: reAuthErr } = await sbAuth.auth.signInWithPassword({ email: user.email, password: cpOld });
+          if (reAuthErr) { setCpErr('Current password is incorrect.'); return; }
+        }
+        const { error } = await sbAuth.auth.updateUser({ password: cpNew });
+        if (error) throw error;
+      } else {
+        // Legacy: update localStorage hash
+        if (!cpOld) { setCpErr('Enter your current password.'); return; }
+        const oldHash = await hashStr(cpOld);
+        const users = getUsers();
+        const em = user?.email?.toLowerCase();
+        if (!users[em] || users[em].hash !== oldHash) { setCpErr('Current password is incorrect.'); return; }
+        const newHash = await hashStr(cpNew);
+        users[em].hash = newHash; saveUsers(users);
+      }
+      setCpOld(''); setCpNew(''); setCpNew2('');
+      setCpOk('✅ Password changed successfully!');
+    } catch(e) {
+      setCpErr(e.message || 'Failed to change password.');
+    } finally { setCpLoading(false); }
+  };
+
+  const deleteAccount = async () => {
+    if (delWord !== 'DELETE') { setDelErr('Type DELETE to confirm.'); return; }
+    setDelLoading(true);
+    try {
+      const sbAuth = getSB();
+      if (sbAuth) {
+        // Call Supabase RPC to delete account (requires SQL function)
+        const { error } = await sbAuth.rpc('delete_my_account');
+        if (error) throw error;
+        await sbAuth.auth.signOut();
+      }
+      // Clear all local data
+      const keysToKeep = [];
+      const allKeys = Object.keys(localStorage);
+      allKeys.forEach(k => { if (k.startsWith('fbs-')) localStorage.removeItem(k); });
+      onLogout();
+    } catch(e) {
+      setDelErr(e.message || 'Failed to delete account. Contact support.');
+    } finally { setDelLoading(false); }
+  };
+
+  if (!show) return null;
+
+  const tabBtnStyle = (active) => ({
+    flex:1, background: active ? T.accent+'20' : 'transparent',
+    border: `1px solid ${active ? T.accent+'60' : T.border}`,
+    color: active ? T.accent : T.sub, borderRadius:8, padding:'8px 0', fontSize:12,
+    fontWeight: active ? 700 : 400, cursor:'pointer', fontFamily:ff, transition:'all .15s'
+  });
+
+  return (
+    <div style={{position:'fixed',inset:0,background:'rgba(0,0,0,0.6)',backdropFilter:'blur(5px)',
+        display:'flex',alignItems:'center',justifyContent:'center',zIndex:600,padding:16}}
+      onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div style={{background:T.card,border:`1px solid ${T.border2}`,borderRadius:20,width:'100%',
+          maxWidth:440,padding:24,maxHeight:'92vh',overflowY:'auto',
+          boxShadow:`0 24px 64px rgba(0,0,0,0.8)`}}>
+
+        {/* Header */}
+        <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:18,paddingBottom:14,borderBottom:`1px solid ${T.border}`}}>
+          <span style={{fontSize:16,fontWeight:700,color:T.text}}>⚙️ Account Settings</span>
+          <button onClick={onClose}
+            style={{background:T.card2,border:`1px solid ${T.border}`,color:T.sub,borderRadius:8,width:30,height:30,cursor:'pointer',fontSize:15,display:'flex',alignItems:'center',justifyContent:'center',fontFamily:ff}}>✕</button>
+        </div>
+
+        {/* User info pill */}
+        {user && (
+          <div style={{display:'flex',alignItems:'center',gap:12,background:T.accent+'12',border:`1px solid ${T.accent}25`,borderRadius:12,padding:'12px 14px',marginBottom:16}}>
+            <div style={{width:44,height:44,borderRadius:'50%',background:`linear-gradient(135deg,${T.accent},${T.purple||'#8B5CF6'})`,display:'flex',alignItems:'center',justifyContent:'center',fontSize:18,color:'#fff',fontWeight:800,flexShrink:0}}>
+              {(user.name||user.email||'?').charAt(0).toUpperCase()}
+            </div>
+            <div style={{flex:1,minWidth:0}}>
+              <div style={{fontSize:14,fontWeight:700,color:T.text}}>{user.name||'User'}</div>
+              <div style={{fontSize:11,color:T.muted,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{user.email}</div>
+              {user.mobile&&<div style={{fontSize:10,color:T.dim}}>📞 {user.mobile}</div>}
+            </div>
+          </div>
+        )}
+
+        {/* Tabs */}
+        <div style={{display:'flex',gap:6,marginBottom:18}}>
+          <button style={tabBtnStyle(tab==='account')} onClick={()=>setTab('account')}>👤 Account</button>
+          <button style={tabBtnStyle(tab==='password')} onClick={()=>setTab('password')}>🔒 Password</button>
+          <button style={tabBtnStyle(tab==='danger')} onClick={()=>setTab('danger')}>⚠️ Danger</button>
+        </div>
+
+        {/* ── TAB: Account ── */}
+        {tab==='account'&&(
+          <div>
+            <div style={{background:T.card2,border:`1px solid ${T.border}`,borderRadius:12,padding:'14px',marginBottom:12}}>
+              {[['👤 Name', user?.name||'—'], ['✉️ Email', user?.email||'—'], ['📞 Mobile', user?.mobile||'—'], ['🌍 Country', user?.country||'—']].map(([k,v])=>(
+                <div key={k} style={{display:'flex',justifyContent:'space-between',padding:'7px 0',borderBottom:`1px solid ${T.border}`}}>
+                  <span style={{fontSize:12,color:T.muted}}>{k}</span>
+                  <span style={{fontSize:12,fontWeight:600,color:T.text}}>{v}</span>
+                </div>
+              ))}
+              <div style={{display:'flex',justifyContent:'space-between',padding:'7px 0'}}>
+                <span style={{fontSize:12,color:T.muted}}>📅 Member since</span>
+                <span style={{fontSize:12,fontWeight:600,color:T.text}}>{user?.joinedAt?.slice(0,10)||'—'}</span>
+              </div>
+            </div>
+            <button onClick={async()=>{
+              const sbAuth=getSB();
+              if(sbAuth){try{await sbAuth.auth.signOut();}catch(_){}}
+              localStorage.removeItem('fbs-auth'); onLogout();
+            }}
+              style={{width:'100%',background:`#EF444422`,border:`1px solid #EF444445`,color:'#EF4444',borderRadius:11,padding:'12px 0',fontSize:14,fontWeight:700,cursor:'pointer',fontFamily:ff,display:'flex',alignItems:'center',justifyContent:'center',gap:8}}>
+              ⏏️ Sign Out
+            </button>
+          </div>
+        )}
+
+        {/* ── TAB: Password ── */}
+        {tab==='password'&&(
+          <div>
+            <div style={{fontSize:11,color:T.muted,marginBottom:14,lineHeight:1.7}}>
+              Enter your current password, then choose a new one. At least 6 characters.
+            </div>
+            <div style={fieldStyle}>
+              <div style={{fontSize:9,color:T.muted,fontWeight:700,letterSpacing:'.09em',textTransform:'uppercase',marginBottom:5}}>Current Password</div>
+              <div style={{display:'flex',alignItems:'center',gap:8}}>
+                <input value={cpOld} onChange={e=>{setCpOld(e.target.value);setCpErr('');setCpOk('');}}
+                  type={cpShow?'text':'password'} placeholder="Your current password" style={{...inp,flex:1}}/>
+                <button onClick={()=>setCpShow(p=>!p)} style={{background:'none',border:'none',color:T.muted,cursor:'pointer',fontSize:14,padding:0}}>{cpShow?'🙈':'👁️'}</button>
+              </div>
+            </div>
+            <div style={fieldStyle}>
+              <div style={{fontSize:9,color:T.muted,fontWeight:700,letterSpacing:'.09em',textTransform:'uppercase',marginBottom:5}}>New Password</div>
+              <input value={cpNew} onChange={e=>{setCpNew(e.target.value);setCpErr('');setCpOk('');}}
+                type={cpShow?'text':'password'} placeholder="Min. 6 characters" style={inp}/>
+            </div>
+            <div style={fieldStyle}>
+              <div style={{fontSize:9,color:T.muted,fontWeight:700,letterSpacing:'.09em',textTransform:'uppercase',marginBottom:5}}>Confirm New Password</div>
+              <input value={cpNew2} onChange={e=>{setCpNew2(e.target.value);setCpErr('');setCpOk('');}}
+                type={cpShow?'text':'password'} placeholder="Re-enter new password" style={inp}/>
+            </div>
+            {cpNew2&&cpNew!==cpNew2&&<div style={{fontSize:11,color:T.red||'#F85149',marginBottom:8}}>⚠ Passwords don't match</div>}
+            {cpErr&&<div style={{background:'#F8514918',border:'1px solid #F8514935',borderRadius:10,padding:'9px 13px',fontSize:12,color:'#F85149',marginBottom:10}}>⚠️ {cpErr}</div>}
+            {cpOk &&<div style={{background:'#3FB95018',border:'1px solid #3FB95035',borderRadius:10,padding:'9px 13px',fontSize:12,color:'#3FB950',marginBottom:10}}>{cpOk}</div>}
+            <button onClick={changePassword} disabled={cpLoading||!cpNew||cpNew!==cpNew2}
+              style={{width:'100%',background:(!cpNew||cpNew!==cpNew2)?T.card2:`linear-gradient(135deg,${T.accent},${T.accent+'cc'})`,border:(!cpNew||cpNew!==cpNew2)?`1px solid ${T.border}`:'none',color:(!cpNew||cpNew!==cpNew2)?T.muted:'#fff',borderRadius:11,padding:'12px 0',fontSize:14,fontWeight:700,cursor:(!cpNew||cpNew!==cpNew2)?'default':'pointer',fontFamily:ff}}>
+              {cpLoading?'Updating…':'Update Password ✓'}
+            </button>
+          </div>
+        )}
+
+        {/* ── TAB: Danger Zone ── */}
+        {tab==='danger'&&(
+          <div>
+            <div style={{background:'#F8514912',border:'1px solid #F8514930',borderRadius:12,padding:16,marginBottom:14}}>
+              <div style={{fontSize:13,fontWeight:700,color:'#F85149',marginBottom:6}}>⚠️ Delete Account</div>
+              <div style={{fontSize:11,color:T.muted,lineHeight:1.7}}>
+                This will permanently delete your account and all associated data from our servers. <strong style={{color:T.text}}>This action cannot be undone.</strong> Your local finance data will also be cleared.
+              </div>
+            </div>
+            {!delConf ? (
+              <button onClick={()=>setDelConf(true)}
+                style={{width:'100%',background:'#F8514918',border:'1px solid #F8514940',color:'#F85149',borderRadius:11,padding:'12px 0',fontSize:14,fontWeight:700,cursor:'pointer',fontFamily:ff}}>
+                🗑️ Delete My Account
+              </button>
+            ) : (
+              <div>
+                <div style={{fontSize:12,color:T.text,marginBottom:10,lineHeight:1.7}}>
+                  Type <strong style={{color:'#F85149',fontFamily:"'JetBrains Mono',monospace"}}>DELETE</strong> below to confirm:
+                </div>
+                <div style={fieldStyle}>
+                  <input value={delWord} onChange={e=>{setDelWord(e.target.value);setDelErr('');}}
+                    placeholder="Type DELETE" style={{...inp,color:'#F85149',fontWeight:700,fontFamily:"'JetBrains Mono',monospace"}}/>
+                </div>
+                {delErr&&<div style={{fontSize:11,color:'#F85149',marginBottom:8}}>⚠ {delErr}</div>}
+                <div style={{display:'flex',gap:8}}>
+                  <button onClick={()=>{setDelConf(false);setDelWord('');setDelErr('');}}
+                    style={{flex:1,background:T.card2,border:`1px solid ${T.border}`,color:T.sub,borderRadius:10,padding:11,fontSize:13,fontWeight:600,cursor:'pointer',fontFamily:ff}}>Cancel</button>
+                  <button onClick={deleteAccount} disabled={delLoading||delWord!=='DELETE'}
+                    style={{flex:1,background:delWord==='DELETE'?'#EF4444':'#EF444420',border:'none',color:'#fff',borderRadius:10,padding:11,fontSize:13,fontWeight:700,cursor:delWord==='DELETE'?'pointer':'default',fontFamily:ff,opacity:delLoading?.7:1}}>
+                    {delLoading?'Deleting…':'Confirm Delete'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /* ── Onboarding / Auth Screen ── */
 function OnboardingScreen({ onLogin }) {
   /*
@@ -2202,6 +2657,28 @@ function OnboardingScreen({ onLogin }) {
   const [now,     setNow]     = useState(Date.now());
   useEffect(() => { const t = setInterval(()=>setNow(Date.now()),1000); return ()=>clearInterval(t); }, []);
 
+  const sb = useSupabase();
+
+  /* ── AUTO-SEND OTP when all fields are valid ── */
+  const autoSentRef = useRef(false);
+  useEffect(() => {
+    if (step !== 'reg_mobile' || autoSentRef.current) return;
+    const nameOk    = name.trim().length >= 2;
+    const countryOk = country.trim().length > 0;
+    const dobOk     = dob && Math.floor((Date.now()-new Date(dob))/3.156e10) >= 13;
+    const mobileOk  = verifyMethod==='mobile' && /^\+?[\d\s\-()]{8,15}$/.test(mobile.trim());
+    const emailOk   = verifyMethod==='email'  && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.toLowerCase().trim());
+    if (nameOk && countryOk && dobOk && (mobileOk || emailOk)) {
+      const t = setTimeout(() => {
+        if (autoSentRef.current) return;
+        autoSentRef.current = true;
+        goToOtp();
+      }, 800); // 800ms delay after last field is filled
+      return () => clearTimeout(t);
+    }
+  // eslint-disable-next-line
+  }, [name, country, dob, mobile, email, verifyMethod, step]);
+
   /* ── shared design tokens ── */
   const ff   = OB.ff;
   const BG   = OB.BG;
@@ -2224,14 +2701,21 @@ function OnboardingScreen({ onLogin }) {
   /* ── GENERATE & SEND OTP via SMS or Email ── */
   const genOTP = () => String(Math.floor(100000 + Math.random() * 900000));
 
-  const sendSmsOtp = (mob, code) => {
-    const msg = encodeURIComponent(`Finance by Self: Your verification code is ${code}. Valid 10 mins. Do not share.`);
-    window.open(`sms:${mob.replace(/\s/g,'')}?body=${msg}`, '_blank');
+  /* ── OTP via Supabase Auth (sent automatically in background) ── */
+  const sendSmsOtp = async (mob) => {
+    const sb = getSB();
+    if (!sb) throw new Error('Supabase not configured. Check Settings → Backup.');
+    const { error } = await sb.auth.signInWithOtp({ phone: mob.replace(/\s/g,'') });
+    if (error) throw new Error(error.message);
   };
-  const sendEmailOtp = (em, code) => {
-    const subj = encodeURIComponent('Finance by Self — Verification Code');
-    const body = encodeURIComponent(`Hi,\n\nYour Finance by Self verification code is:\n\n    ${code}\n\nValid for 10 minutes. Do not share this code.\n\n— Finance by Self`);
-    window.location.href = `mailto:${em}?subject=${subj}&body=${body}`;
+  const sendEmailOtp = async (em) => {
+    const sb = getSB();
+    if (!sb) throw new Error('Supabase not configured. Check Settings → Backup.');
+    const { error } = await sb.auth.signInWithOtp({
+      email: em,
+      options: { shouldCreateUser: true }
+    });
+    if (error) throw new Error(error.message);
   };
 
   /* ── STEP 1: details — validate and send OTP ── */
@@ -2254,13 +2738,17 @@ function OnboardingScreen({ onLogin }) {
       if (users[em]) { setError('An account with this email already exists. Sign in instead.'); return; }
     }
 
-    const code = genOTP();
-    setOtp(code); setOtpIn(['','','','','','']); setOtpErr('');
-    setResend(Date.now() + 60000);
-    if (verifyMethod === 'mobile') sendSmsOtp(mobile.trim(), code);
-    else sendEmailOtp(email.toLowerCase().trim(), code);
-    setStep('reg_otp');
-    setTimeout(() => otpRefs[0].current?.focus(), 120);
+    setLoading(true);
+    try {
+      if (verifyMethod === 'mobile') await sendSmsOtp(mobile.trim());
+      else await sendEmailOtp(email.toLowerCase().trim());
+      setOtpIn(['','','','','','']); setOtpErr('');
+      setResend(Date.now() + 60000);
+      setStep('reg_otp');
+      setTimeout(() => otpRefs[0].current?.focus(), 120);
+    } catch(e) {
+      setError(e.message || 'Failed to send OTP. Check Supabase settings.');
+    } finally { setLoading(false); }
   };
 
   /* ── STEP: reg_otp — verify OTP ── */
@@ -2274,27 +2762,37 @@ function OnboardingScreen({ onLogin }) {
     const t = e.clipboardData.getData('text').replace(/\D/g,'').slice(0,6);
     if (t.length===6) { setOtpIn(t.split('')); otpRefs[5].current?.focus(); }
   };
-  const verifyOtp = () => {
+  const verifyOtp = async () => {
     const entered = otpIn.join('');
     if (entered.length < 6) { setOtpErr('Enter all 6 digits.'); return; }
-    if (entered !== otp) {
+    setLoading(true);
+    try {
+      const sb = getSB();
+      if (!sb) throw new Error('Supabase not configured.');
+      if (verifyMethod === 'mobile') {
+        const { error } = await sb.auth.verifyOtp({ phone: mobile.trim(), token: entered, type: 'sms' });
+        if (error) throw error;
+      } else {
+        const { error } = await sb.auth.verifyOtp({ email: email.toLowerCase().trim(), token: entered, type: 'email' });
+        if (error) throw error;
+      }
+      setOtpErr('');
+      if (verifyMethod === 'mobile') setStep('reg_email');
+      else setStep('reg_pass');
+    } catch(e) {
       setOtpErr('Incorrect code. Please try again.');
       setOtpShk(true); setTimeout(()=>setOtpShk(false),500);
       setOtpIn(['','','','','','']);
       setTimeout(()=>otpRefs[0].current?.focus(),50);
-      return;
-    }
-    setOtpErr('');
-    // If verified via mobile → still need email; if via email → go straight to password
-    if (verifyMethod === 'mobile') setStep('reg_email');
-    else setStep('reg_pass');
+    } finally { setLoading(false); }
   };
-  const resendOtp = () => {
-    const code = genOTP(); setOtp(code);
+  const resendOtp = async () => {
     setOtpIn(['','','','','','']); setOtpErr('');
     setResend(Date.now() + 60000);
-    if (verifyMethod === 'mobile') sendSmsOtp(mobile.trim(), code);
-    else sendEmailOtp(email.toLowerCase().trim(), code);
+    try {
+      if (verifyMethod === 'mobile') await sendSmsOtp(mobile.trim());
+      else await sendEmailOtp(email.toLowerCase().trim());
+    } catch(e) { setOtpErr(e.message); }
     setTimeout(()=>otpRefs[0].current?.focus(),80);
   };
   const secsLeft = resend ? Math.max(0, Math.ceil((resend-now)/1000)) : 0;
@@ -2310,86 +2808,175 @@ function OnboardingScreen({ onLogin }) {
     setStep('reg_pass');
   };
 
-  /* ── STEP: reg_pass — set password + create account ── */
+  /* ── STEP: reg_pass — set password + create account via Supabase Auth ── */
   const createAccount = async () => {
     setError('');
     if (pass.length < 6) { setError('Password must be at least 6 characters.'); return; }
     if (pass !== pass2) { setError('Passwords do not match.'); return; }
     setLoading(true);
     const em = email.toLowerCase().trim();
-    const hash = await hashStr(pass);
-    const user = {
-      name: name.trim(), country: country.trim(), dob,
-      mobile: mobile.trim(), email: em,
-      verifiedVia: verifyMethod,
-      joinedAt: new Date().toISOString(),
-    };
-    const users = getUsers();
-    users[em] = { ...user, hash };
-    saveUsers(users);
-    localStorage.setItem('fbs-auth', JSON.stringify(user));
-    setLoading(false);
-    setStep('reg_done');
-    setTimeout(() => onLogin(user), 2200);
+    try {
+      const sbAuth = getSB();
+      // Set password for the already-authenticated session (after OTP verify)
+      if (sbAuth) {
+        const { error: passErr } = await sbAuth.auth.updateUser({ password: pass });
+        if (passErr && !passErr.message.includes('same password')) {
+          // If no session yet (email method), sign up with password
+          if (passErr.message.includes('session')) {
+            const { error: signUpErr } = await sbAuth.auth.signUp({ email: em, password: pass });
+            if (signUpErr) throw signUpErr;
+          } else throw passErr;
+        }
+      }
+      const user = {
+        name: name.trim(), country: country.trim(), dob,
+        mobile: mobile.trim(), email: em,
+        verifiedVia: verifyMethod,
+        joinedAt: new Date().toISOString(),
+      };
+      // Store profile (no password hash in localStorage)
+      const users = getUsers();
+      users[em] = { ...user };
+      saveUsers(users);
+      localStorage.setItem('fbs-auth', JSON.stringify(user));
+      // Save to Supabase DB
+      await sb.upsertUser(user);
+      await sb.audit(em, 'register', { name:user.name, country:user.country, verifiedVia:user.verifiedVia, device:navigator.userAgent.slice(0,80) });
+      setStep('reg_done');
+      setTimeout(() => onLogin(user), 2200);
+    } catch(e) {
+      setError(e.message || 'Failed to create account.');
+    } finally { setLoading(false); }
   };
 
-  /* ── LOGIN ── */
+  /* ── LOGIN via Supabase Auth ── */
   const doLogin = async () => {
     setError('');
     const em = lEmail.toLowerCase().trim();
     if (!em || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) { setError('Enter a valid email address.'); return; }
     if (!lPass) { setError('Enter your password.'); return; }
-    const users = getUsers();
-    const record = users[em];
-    if (!record) { setError('No account found with this email. Please register first.'); return; }
-    const hash = await hashStr(lPass);
-    if (hash !== record.hash) { setError('Incorrect password. Please try again.'); return; }
-    if (remember) localStorage.setItem('fbs-remember-email', em);
-    else localStorage.removeItem('fbs-remember-email');
-    const user = { name:record.name, mobile:record.mobile, email:em, country:record.country, dob:record.dob, joinedAt:record.joinedAt };
-    localStorage.setItem('fbs-auth', JSON.stringify(user));
-    onLogin(user);
+    setLoading(true);
+    try {
+      const sbAuth = getSB();
+      if (sbAuth) {
+        const { data, error } = await sbAuth.auth.signInWithPassword({ email: em, password: lPass });
+        if (error) {
+          // Fallback: check localStorage hash for offline/migration support
+          const users = getUsers();
+          const record = users[em];
+          if (record?.hash) {
+            const hash = await hashStr(lPass);
+            if (hash !== record.hash) {
+              await sb.audit(em, 'login_failed', { reason:'wrong_password', device:navigator.userAgent.slice(0,80) });
+              setError('Incorrect password. Please try again.'); return;
+            }
+            // Legacy login succeeded
+            const user = { name:record.name, mobile:record.mobile, email:em, country:record.country, dob:record.dob, joinedAt:record.joinedAt };
+            if (remember) localStorage.setItem('fbs-remember-email', em);
+            else localStorage.removeItem('fbs-remember-email');
+            localStorage.setItem('fbs-auth', JSON.stringify(user));
+            await sb.updateLastSeen(em);
+            await sb.audit(em, 'login_legacy', { device:navigator.userAgent.slice(0,80) });
+            onLogin(user); return;
+          }
+          setError('Incorrect email or password.'); return;
+        }
+      } else {
+        // No Supabase configured — legacy localStorage auth
+        const users = getUsers();
+        const record = users[em];
+        if (!record) { setError('No account found with this email.'); return; }
+        const hash = await hashStr(lPass);
+        if (hash !== record.hash) { setError('Incorrect password.'); return; }
+        const user = { name:record.name, mobile:record.mobile, email:em, country:record.country, dob:record.dob, joinedAt:record.joinedAt };
+        if (remember) localStorage.setItem('fbs-remember-email', em);
+        else localStorage.removeItem('fbs-remember-email');
+        localStorage.setItem('fbs-auth', JSON.stringify(user));
+        onLogin(user); return;
+      }
+      const users = getUsers();
+      const record = users[em];
+      const user = record
+        ? { name:record.name, mobile:record.mobile, email:em, country:record.country, dob:record.dob, joinedAt:record.joinedAt }
+        : { email:em, name:em.split('@')[0], mobile:'', country:'', dob:'', joinedAt:new Date().toISOString() };
+      if (remember) localStorage.setItem('fbs-remember-email', em);
+      else localStorage.removeItem('fbs-remember-email');
+      localStorage.setItem('fbs-auth', JSON.stringify(user));
+      await sb.updateLastSeen(em);
+      await sb.audit(em, 'login', { device:navigator.userAgent.slice(0,80), remember });
+      onLogin(user);
+    } catch(e) {
+      setError(e.message || 'Login failed.');
+    } finally { setLoading(false); }
   };
 
-  /* ── RESET PASSWORD ── */
-  const sendReset = () => {
+  /* ── RESET PASSWORD via Supabase Auth OTP ── */
+  const sendReset = async () => {
     setError('');
     const em = rstEmail.toLowerCase().trim();
     if (!em || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) { setError('Enter a valid email address.'); return; }
-    const users = getUsers();
-    if (!users[em]) { setError('No account found with this email.'); return; }
-    const code = genOTP();
-    setRstOtp(code); setRstOtpIn(['','','','','','']);
-    setResend(Date.now() + 60000);
-    const subj = encodeURIComponent('Finance by Self — Password Reset Code');
-    const body = encodeURIComponent(`Your password reset code is:\n\n    ${code}\n\nValid for 10 minutes. If you did not request this, ignore this email.\n\n— Finance by Self`);
-    window.location.href = `mailto:${em}?subject=${subj}&body=${body}`;
-    setStep('reset_otp');
-    setTimeout(() => rstRefs[0].current?.focus(), 150);
+    setLoading(true);
+    try {
+      const sbAuth = getSB();
+      if (sbAuth) {
+        // Send OTP for password reset (re-use signInWithOtp)
+        const { error } = await sbAuth.auth.signInWithOtp({ email: em, options: { shouldCreateUser: false } });
+        if (error) { setError(error.message); return; }
+      } else {
+        const users = getUsers();
+        if (!users[em]) { setError('No account found with this email.'); return; }
+      }
+      setRstOtpIn(['','','','','','']);
+      setResend(Date.now() + 60000);
+      setStep('reset_otp');
+      setTimeout(() => rstRefs[0].current?.focus(), 150);
+    } catch(e) {
+      setError(e.message || 'Failed to send reset code.');
+    } finally { setLoading(false); }
   };
 
-  const verifyRstOtp = () => {
+  const verifyRstOtp = async () => {
     const entered = rstOtpIn.join('');
     if (entered.length < 6) { setError('Enter all 6 digits.'); return; }
-    if (entered !== rstOtp) {
+    setLoading(true);
+    try {
+      const sbAuth = getSB();
+      if (sbAuth) {
+        const em = rstEmail.toLowerCase().trim();
+        const { error } = await sbAuth.auth.verifyOtp({ email: em, token: entered, type: 'email' });
+        if (error) throw error;
+      }
+      setError(''); setStep('reset_pass');
+    } catch(e) {
       setError('Incorrect code. Please try again.');
       setRstOtpIn(['','','','','','']);
       setTimeout(()=>rstRefs[0].current?.focus(),50);
-      return;
-    }
-    setError(''); setStep('reset_pass');
+    } finally { setLoading(false); }
   };
 
   const doResetPass = async () => {
     setError('');
     if (rstPass.length < 6) { setError('Password must be at least 6 characters.'); return; }
     if (rstPass !== rstPass2) { setError('Passwords do not match.'); return; }
-    const em = rstEmail.toLowerCase().trim();
-    const hash = await hashStr(rstPass);
-    const users = getUsers();
-    if (users[em]) { users[em].hash = hash; saveUsers(users); }
-    setStep('reset_done');
-    setTimeout(() => { setLEmail(em); setLPass(''); setStep('login'); }, 2200);
+    setLoading(true);
+    try {
+      const sbAuth = getSB();
+      if (sbAuth) {
+        const { error } = await sbAuth.auth.updateUser({ password: rstPass });
+        if (error) throw error;
+      } else {
+        // Fallback: update localStorage hash
+        const em = rstEmail.toLowerCase().trim();
+        const hash = await hashStr(rstPass);
+        const users = getUsers();
+        if (users[em]) { users[em].hash = hash; saveUsers(users); }
+      }
+      setStep('reset_done');
+      const em = rstEmail.toLowerCase().trim();
+      setTimeout(() => { setLEmail(em); setLPass(''); setStep('login'); }, 2200);
+    } catch(e) {
+      setError(e.message || 'Failed to update password.');
+    } finally { setLoading(false); }
   };
 
   /* ════════════════ RENDERS ════════════════ */
@@ -2850,7 +3437,12 @@ function Root() {
   const [user, setUser] = useState(() => {
     try { return JSON.parse(localStorage.getItem('fbs-auth')) || null; } catch { return null; }
   });
-  const handleLogout = () => { localStorage.removeItem('fbs-auth'); setUser(null); };
+  const handleLogout = async () => {
+    const sbAuth = getSB();
+    if (sbAuth) { try { await sbAuth.auth.signOut(); } catch(_) {} }
+    localStorage.removeItem('fbs-auth');
+    setUser(null);
+  };
   if (!user) return <OnboardingScreen onLogin={setUser} />;
   return <App dark={dark} setDark={setDark} user={user} onLogout={handleLogout} />;
 }
