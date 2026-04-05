@@ -1,0 +1,2926 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Finance by Self" />
+  <meta name="theme-color" content="#4F46E5" />
+  <meta name="description" content="Personal Finance Manager — track income, expenses, assets and debts offline." />
+
+  <title>Finance by Self</title>
+
+  <!-- PWA Manifest inline -->
+  <link rel="manifest" href="data:application/json;charset=utf-8,%7B%22name%22%3A%22Finance%20by%20Self%22%2C%22short_name%22%3A%22FinanceSelf%22%2C%22description%22%3A%22Personal%20Finance%20Manager%22%2C%22start_url%22%3A%22.%22%2C%22display%22%3A%22standalone%22%2C%22background_color%22%3A%22%234F46E5%22%2C%22theme_color%22%3A%22%234F46E5%22%2C%22orientation%22%3A%22any%22%2C%22icons%22%3A%5B%7B%22src%22%3A%22data%3Aimage%2Fsvg%2Bxml%2C%253Csvg%2520xmlns%253D%2527http%253A%2F%2Fwww.w3.org%2F2000%2Fsvg%2527%2520viewBox%253D%25270%25200%252096%252096%2527%253E%253Crect%2520width%253D%252796%2527%2520height%253D%252796%2527%2520rx%253D%252720%2527%2520fill%253D%2527%25234F46E5%2527%2F%253E%253Ctext%2520x%253D%252750%2525%2527%2520y%253D%252760%2527%2520text-anchor%253D%2527middle%2527%2520font-size%253D%252748%2527%2520fill%253D%2527white%2527%253E%25E2%2582%25BF%253C%2Ftext%253E%253C%2Fsvg%253E%22%2C%22sizes%22%3A%22any%22%2C%22type%22%3A%22image%2Fsvg%2Bxml%22%7D%5D%7D" />
+
+  <!-- Apple touch icon (inline SVG as data URI) -->
+  <link rel="apple-touch-icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 96 96'><rect width='96' height='96' rx='20' fill='%234F46E5'/><text x='50%25' y='60' text-anchor='middle' font-size='48' fill='white'>₿</text></svg>" />
+
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; overflow-x: hidden; }
+    #root { height: 100%; }
+    /* Safe area for notched phones */
+    body { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  </style>
+
+  <!-- React + ReactDOM (production builds for performance) -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <!-- Babel standalone to transpile JSX in-browser -->
+  <script src="https://unpkg.com/@babel/standalone@7.23.6/babel.min.js"></script>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel" data-presets="react">
+    // Make React hooks available globally (Babel standalone JSX transform needs this)
+    const { useState, useMemo, useEffect, useRef, useCallback } = React;
+
+
+/* ─────────────────────────────────────────────────────────────
+   GOOGLE_CLIENT_ID — read from localStorage so it can be
+   configured inside the app without editing code.
+   Set it once in Backup → Google Drive → Settings.
+───────────────────────────────────────────────────────────── */
+const GOOGLE_CLIENT_ID = localStorage.getItem('fbs-gcid') || '';
+
+/* ─────────────────────────────────────────────────────────────
+   useGoogleDrive — per-user Drive backup (one Client ID, any Google account)
+   Each user's data lives in their own Drive as finance-by-self-{email}.fbsbak
+───────────────────────────────────────────────────────────── */
+function useGoogleDrive(userEmail) {
+  const fileKey   = userEmail ? `fbs-gdrive-fid-${userEmail}` : 'fbs-gdrive-fid';
+  const syncKey   = userEmail ? `fbs-gdrive-synced-${userEmail}` : 'fbs-gdrive-synced';
+  const fileName  = userEmail ? `finance-by-self-${userEmail}.fbsbak` : 'finance-by-self.fbsbak';
+
+  const [driveStatus,  setDriveStatus]  = useState('idle'); // idle | connecting | connected | error
+  const [driveToken,   setDriveToken]   = useState(null);
+  const [driveMsg,     setDriveMsg]     = useState('');
+  const [driveFileId,  setDriveFileId]  = useState(() => localStorage.getItem(fileKey) || null);
+  const [driveLoading, setDriveLoading] = useState(false);
+  const [lastSynced,   setLastSynced]   = useState(() => localStorage.getItem(syncKey) || null);
+  const [driveUser,    setDriveUser]    = useState(null); // signed-in Google account info
+  const tokenClientRef = useRef(null);
+
+  const driveReport = (type, text) => {
+    setDriveStatus(type);
+    setDriveMsg(text);
+    if (type !== 'connecting') setTimeout(() => { setDriveStatus(s => s === type ? 'idle' : s); setDriveMsg(''); }, 5000);
+  };
+
+  const loadGIS = () => new Promise((resolve, reject) => {
+    if (window.google?.accounts?.oauth2) { resolve(); return; }
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client';
+    s.onload = resolve;
+    s.onerror = () => reject(new Error('Could not load Google Sign-In library.'));
+    document.head.appendChild(s);
+  });
+
+  const driveConnect = async (overrideCid) => {
+    const cid = (overrideCid || localStorage.getItem('fbs-gcid') || '').trim();
+    if (!cid) {
+      driveReport('error', 'No Client ID saved yet.');
+      return;
+    }
+    driveReport('connecting', 'Opening Google sign-in…');
+    try {
+      await loadGIS();
+      tokenClientRef.current = window.google.accounts.oauth2.initTokenClient({
+        client_id: cid,
+        scope: 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email',
+        callback: async (resp) => {
+          if (resp.error) { driveReport('error', 'Sign-in cancelled or failed.'); return; }
+          setDriveToken(resp.access_token);
+          setDriveStatus('connected');
+          try {
+            const ui = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+              headers: { Authorization: `Bearer ${resp.access_token}` }
+            });
+            const udata = await ui.json();
+            setDriveUser(udata);
+          } catch (_) {}
+          setDriveMsg('Connected ✓');
+          setTimeout(() => setDriveMsg(''), 3000);
+        },
+      });
+      tokenClientRef.current.requestAccessToken({ prompt: 'select_account' });
+    } catch (e) { driveReport('error', e.message); }
+  };
+
+  const driveDisconnect = () => {
+    if (driveToken && window.google?.accounts?.oauth2) {
+      try { window.google.accounts.oauth2.revoke(driveToken); } catch (_) {}
+    }
+    setDriveToken(null); setDriveStatus('idle'); setDriveMsg(''); setDriveUser(null);
+  };
+
+  const handleExpired = () => {
+    setDriveToken(null); setDriveStatus('idle');
+    driveReport('error', 'Session expired — please reconnect Drive.');
+  };
+
+  const driveSave = async (payload) => {
+    if (!driveToken) { driveReport('error', 'Not connected to Drive.'); return false; }
+    setDriveLoading(true);
+    try {
+      const content = JSON.stringify(payload, null, 2);
+      const meta    = { name: fileName, mimeType: 'application/json' };
+      const form    = new FormData();
+      form.append('metadata', new Blob([JSON.stringify(meta)], { type: 'application/json' }));
+      form.append('file',     new Blob([content],            { type: 'application/json' }));
+      const url    = driveFileId
+        ? `https://www.googleapis.com/upload/drive/v3/files/${driveFileId}?uploadType=multipart`
+        : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart';
+      const method = driveFileId ? 'PATCH' : 'POST';
+      const res    = await fetch(url, { method, headers: { Authorization: `Bearer ${driveToken}` }, body: form });
+      if (!res.ok) {
+        const err = await res.json();
+        if (err.error?.code === 401) { handleExpired(); return false; }
+        throw new Error(err.error?.message || 'Upload failed');
+      }
+      const data = await res.json();
+      setDriveFileId(data.id);
+      localStorage.setItem(fileKey, data.id);
+      const ts = new Date().toLocaleString();
+      setLastSynced(ts); localStorage.setItem(syncKey, ts);
+      driveReport('done', 'Saved to your Google Drive ✓');
+      return true;
+    } catch (e) { driveReport('error', 'Drive save failed: ' + e.message); return false; }
+    finally { setDriveLoading(false); }
+  };
+
+  const driveLoad = async () => {
+    if (!driveToken) { driveReport('error', 'Not connected to Drive.'); return null; }
+    setDriveLoading(true);
+    try {
+      const q   = encodeURIComponent(`name='${fileName}' and trashed=false`);
+      const search = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime+desc`,
+        { headers: { Authorization: `Bearer ${driveToken}` } }
+      );
+      if (!search.ok) { const e = await search.json(); if (e.error?.code===401){handleExpired();return null;} throw new Error('Search failed'); }
+      const { files } = await search.json();
+      if (!files?.length) { driveReport('error', 'No backup found in your Drive yet.'); return null; }
+      const fid = files[0].id;
+      setDriveFileId(fid); localStorage.setItem(fileKey, fid);
+      const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${fid}?alt=media`,
+        { headers: { Authorization: `Bearer ${driveToken}` } });
+      if (!dl.ok) throw new Error('Download failed');
+      const parsed = await dl.json();
+      const ts = new Date().toLocaleString();
+      setLastSynced(ts); localStorage.setItem(syncKey, ts);
+      driveReport('done', `Loaded from Drive ✓  (saved ${files[0].modifiedTime?.slice(0,10)})`);
+      return parsed;
+    } catch (e) { driveReport('error', 'Drive load failed: ' + e.message); return null; }
+    finally { setDriveLoading(false); }
+  };
+
+  const isConfigured = !!(localStorage.getItem('fbs-gcid') || '').trim();
+
+  return {
+    driveStatus, driveMsg, driveToken, driveUser,
+    driveConnect, driveDisconnect, driveSave, driveLoad,
+    driveLoading, lastSynced, driveFileId, isConfigured,
+    isConnected: driveStatus === 'connected' && !!driveToken,
+  };
+}
+
+/* ─────────────────────────────────────────────────────────────
+   INLINED: useBackup hook
+───────────────────────────────────────────────────────────── */
+let _XLSX = null;
+async function _getXLSX() {
+  if (_XLSX) return _XLSX;
+  return new Promise((resolve, reject) => {
+    if (window.XLSX) { _XLSX = window.XLSX; resolve(_XLSX); return; }
+    const s = document.createElement('script');
+    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+    s.onload  = () => { _XLSX = window.XLSX; resolve(_XLSX); };
+    s.onerror = () => reject(new Error('Failed to load SheetJS'));
+    document.head.appendChild(s);
+  });
+}
+function _downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = Object.assign(document.createElement('a'), { href: url, download: filename });
+  document.body.appendChild(a); a.click();
+  setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url); }, 500);
+}
+function _serialise({ txns, assets, liabs, bdg, curCode, dark }) {
+  return { version: '1.0.0', app: 'Finance by Self', exportedAt: new Date().toISOString(),
+    data: { txns, assets, liabs, bdg, curCode, dark } };
+}
+function useBackup({ txns, assets, liabs, bdg, curCode, dark,
+                     setTxns, setAssets, setLiabs, setBdg, setCur, setDark,
+                     getCur }) {
+  const [status, setStatus] = useState('');
+  const [msg, setMsg]    = useState('');
+  const report = (type, text) => { setStatus(type); setMsg(text); setTimeout(() => setStatus(''), 4000); };
+
+  const createBackup = useCallback(async () => {
+    try {
+      const payload = JSON.stringify(_serialise({ txns, assets, liabs, bdg, curCode, dark }), null, 2);
+      const date = new Date().toISOString().slice(0, 10);
+      _downloadBlob(new Blob([payload], { type: 'application/json' }), `finance-by-self-${date}.fbsbak`);
+      report('done', 'Backup file downloaded ✓');
+    } catch (e) { report('error', `Backup failed: ${e.message}`); }
+  }, [txns, assets, liabs, bdg, curCode, dark]);
+
+  const restoreBackup = useCallback((file) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const parsed = JSON.parse(e.target.result);
+        const d = parsed.data || parsed;
+        if (d.txns)   setTxns(d.txns);
+        if (d.assets) setAssets(d.assets);
+        if (d.liabs)  setLiabs(d.liabs);
+        if (d.bdg)    setBdg(d.bdg);
+        if (d.curCode) setCur(getCur(d.curCode));
+        if (d.dark !== undefined) setDark(d.dark);
+        report('done', `Restored from ${file.name} ✓`);
+      } catch (e) { report('error', 'Invalid backup file. Please use a .fbsbak file.'); }
+    };
+    reader.onerror = () => report('error', 'Could not read file.');
+    reader.readAsText(file);
+  }, [setTxns, setAssets, setLiabs, setBdg, setCur, setDark, getCur]);
+
+  const exportExcel = useCallback(async () => {
+    try {
+      report('working', 'Building Excel file…');
+      const XL = await _getXLSX();
+      const wb = XL.utils.book_new();
+      const sheets = {
+        Transactions: txns.map(t => ({ ID: t.id, Type: t.type, Category: t.category, Account: t.account, Amount: t.amount, Note: t.note, Date: t.date })),
+        Assets: assets.map(a => ({ ID: a.id, Type: a.type, Name: a.name, 'Current Value': a.value, 'Purchase Price': a.cost || '', 'Interest Rate %': a.rate || '', 'Maturity Date': a.mDate || '', Bank: a.bank || '', 'Start Date': a.start, Notes: a.notes || '' })),
+        Liabilities: liabs.map(l => ({ ID: l.id, Type: l.type, Name: l.name, 'Total Amount': l.total, Remaining: l.remaining, 'Monthly Payment': l.monthly, 'Interest Rate %': l.rate, 'Start Date': l.start, Notes: l.notes || '' })),
+        Budgets: Object.entries(bdg).map(([cat, amt]) => ({ Category: cat, 'Budget Amount': amt })),
+        Summary: [
+          { Key: 'Total Income (period)',   Value: txns.filter(t=>t.type==='income').reduce((s,t)=>s+t.amount,0) },
+          { Key: 'Total Expenses (period)', Value: txns.filter(t=>t.type==='expense').reduce((s,t)=>s+t.amount,0) },
+          { Key: 'Total Asset Value',       Value: assets.reduce((s,a)=>s+a.value,0) },
+          { Key: 'Total Liabilities',       Value: liabs.reduce((s,l)=>s+l.remaining,0) },
+          { Key: 'Currency',                Value: curCode },
+          { Key: 'Exported At',             Value: new Date().toLocaleString() },
+          { Key: 'App',                     Value: 'Finance by Self v1.0.0' },
+        ],
+      };
+      Object.entries(sheets).forEach(([name, data]) => {
+        const ws = XL.utils.json_to_sheet(data);
+        const cols = data[0] ? Object.keys(data[0]).map(k => ({ wch: Math.max(k.length, 12) })) : [];
+        ws['!cols'] = cols;
+        XL.utils.book_append_sheet(wb, ws, name);
+      });
+      const date = new Date().toISOString().slice(0, 10);
+      XL.writeFile(wb, `Finance-by-Self-${date}.xlsx`);
+      report('done', 'Excel file downloaded ✓');
+    } catch (e) { report('error', `Excel export failed: ${e.message}`); }
+  }, [txns, assets, liabs, bdg, curCode]);
+
+  const exportCSV = useCallback((sheetName = 'transactions') => {
+    try {
+      const sources = {
+        transactions: { data: txns, keys: ['id','type','category','account','amount','note','date'] },
+        assets:       { data: assets, keys: ['id','type','name','value','cost','rate','mDate','bank','start','notes'] },
+        liabilities:  { data: liabs,  keys: ['id','type','name','total','remaining','monthly','rate','start','notes'] },
+      };
+      const src = sources[sheetName]; if (!src) return;
+      const header = src.keys.join(',');
+      const rows = src.data.map(row => src.keys.map(k => { const v = String(row[k] ?? ''); return v.includes(',') || v.includes('"') ? `"${v.replace(/"/g,'""')}"` : v; }).join(','));
+      const csv  = [header, ...rows].join('\n');
+      const date = new Date().toISOString().slice(0, 10);
+      _downloadBlob(new Blob([csv], { type: 'text/csv' }), `finance-${sheetName}-${date}.csv`);
+      report('done', `CSV exported (${src.data.length} rows) ✓`);
+    } catch (e) { report('error', `CSV export failed: ${e.message}`); }
+  }, [txns, assets, liabs]);
+
+  const emailExport = useCallback(async () => {
+    try {
+      // First download the backup file
+      const payload = JSON.stringify(_serialise({ txns, assets, liabs, bdg, curCode, dark }), null, 2);
+      const date = new Date().toISOString().slice(0, 10);
+      const filename = `finance-by-self-${date}.fbsbak`;
+      _downloadBlob(new Blob([payload], { type: 'application/json' }), filename);
+      // Then open email client with instructions
+      const subject = encodeURIComponent('Finance by Self — Backup ' + date);
+      const body = encodeURIComponent(
+        `Finance by Self — Data Backup\n` +
+        `━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+        `Date: ${new Date().toLocaleString()}\n` +
+        `Transactions: ${txns.length}\n` +
+        `Assets: ${assets.length}\n` +
+        `Liabilities: ${liabs.length}\n\n` +
+        `A backup file (${filename}) has been downloaded to your device.\n` +
+        `Please attach it to this email before sending.\n\n` +
+        `To restore: open Finance by Self → Backup → Restore Backup → select the .fbsbak file.\n\n` +
+        `— Finance by Self v1.0.0`
+      );
+      setTimeout(() => { window.location.href = `mailto:?subject=${subject}&body=${body}`; }, 600);
+      report('done', 'Backup downloaded — attach it to the opened email ✓');
+    } catch(e) { report('error', `Email export failed: ${e.message}`); }
+  }, [txns, assets, liabs, bdg, curCode, dark]);
+
+  const backupToDrive   = useCallback(() => report('error', 'Sign in with Google to enable Drive backup.'), []);
+  const restoreFromDrive= useCallback(() => report('error', 'Sign in with Google to restore from Drive.'), []);
+  const downloadDriveFile=useCallback(() => {}, []);
+
+  return { status, msg, createBackup, restoreBackup, exportExcel, exportCSV, emailExport, backupToDrive, restoreFromDrive, downloadDriveFile };
+}
+
+/* ─────────────────────────────────────────────────────────────
+   THEMES
+───────────────────────────────────────────────────────────── */
+const LIGHT = {
+  bg:"#F1F5F9", sidebar:"#FFFFFF", card:"#FFFFFF", card2:"#F8FAFC",
+  border:"rgba(0,0,0,0.08)", border2:"rgba(0,0,0,0.14)",
+  muted:"#94A3B8", sub:"#64748B", text:"#0F172A", dim:"#475569",
+  accent:"#4F46E5", acL:"#6366F1",
+  green:"#059669", gnL:"#10B981",
+  red:"#DC2626",   rdL:"#EF4444",
+  amber:"#D97706", amL:"#F59E0B",
+  teal:"#0D9488",  purple:"#7C3AED",
+  track:"rgba(0,0,0,0.07)",
+  sh:"rgba(0,0,0,0.05)", shH:"rgba(0,0,0,0.12)",
+  hg:"linear-gradient(135deg,#EEF2FF,#F0FDF4)",
+  hb:"rgba(79,70,229,0.18)",
+  sc:"#CBD5E1",
+};
+const DARK = {
+  bg:"#0D1117", sidebar:"#161B27", card:"#1C2333", card2:"#212B3B",
+  border:"rgba(255,255,255,0.07)", border2:"rgba(255,255,255,0.12)",
+  muted:"#4B5563", sub:"#8B949E", text:"#E6EDF3", dim:"#8B949E",
+  accent:"#7C72F7", acL:"#9D97FF",
+  green:"#3FB950", gnL:"#56D364",
+  red:"#F85149",   rdL:"#FF7B72",
+  amber:"#D29922", amL:"#E3B341",
+  teal:"#39C5C8",  purple:"#BC8CFF",
+  track:"rgba(255,255,255,0.06)",
+  sh:"rgba(0,0,0,0.3)", shH:"rgba(0,0,0,0.6)",
+  hg:"linear-gradient(135deg,#1a1f3a,#0d2818)",
+  hb:"rgba(124,114,247,0.22)",
+  sc:"#30363D",
+};
+
+/* ─────────────────────────────────────────────────────────────
+   STATIC DATA
+───────────────────────────────────────────────────────────── */
+const CURRENCIES = [
+  {code:"USD",sym:"$",   name:"US Dollar",        flag:"🇺🇸"},
+  {code:"LKR",sym:"Rs.", name:"Sri Lankan Rupee", flag:"🇱🇰"},
+  {code:"EUR",sym:"€",   name:"Euro",             flag:"🇪🇺"},
+  {code:"GBP",sym:"£",   name:"British Pound",    flag:"🇬🇧"},
+  {code:"INR",sym:"₹",   name:"Indian Rupee",     flag:"🇮🇳"},
+  {code:"JPY",sym:"¥",   name:"Japanese Yen",     flag:"🇯🇵"},
+  {code:"AUD",sym:"A$",  name:"Australian Dollar",flag:"🇦🇺"},
+  {code:"CAD",sym:"C$",  name:"Canadian Dollar",  flag:"🇨🇦"},
+  {code:"SGD",sym:"S$",  name:"Singapore Dollar", flag:"🇸🇬"},
+  {code:"AED",sym:"AED", name:"UAE Dirham",       flag:"🇦🇪"},
+  {code:"CNY",sym:"¥",   name:"Chinese Yuan",     flag:"🇨🇳"},
+  {code:"CHF",sym:"Fr",  name:"Swiss Franc",      flag:"🇨🇭"},
+];
+const EXP_CATS = [
+  {id:"food",   label:"Food & Dining",    icon:"🍽️",color:"#DC2626"},
+  {id:"trans",  label:"Transport",         icon:"🚗", color:"#0891B2"},
+  {id:"shop",   label:"Shopping",          icon:"🛍️",color:"#D97706"},
+  {id:"health", label:"Health",            icon:"💊", color:"#059669"},
+  {id:"ent",    label:"Entertainment",     icon:"🎬", color:"#7C3AED"},
+  {id:"bills",  label:"Bills & Utilities", icon:"📱", color:"#EA580C"},
+  {id:"edu",    label:"Education",         icon:"📚", color:"#2563EB"},
+  {id:"other",  label:"Other",             icon:"📦", color:"#64748B"},
+];
+const INC_CATS = [
+  {id:"salary",  label:"Salary",    icon:"💼",color:"#059669"},
+  {id:"free",    label:"Freelance", icon:"💻",color:"#0891B2"},
+  {id:"invest",  label:"Investment",icon:"📈",color:"#16A34A"},
+  {id:"gift",    label:"Gift",      icon:"🎁",color:"#DB2777"},
+  {id:"other",   label:"Other",     icon:"✨",color:"#9333EA"},
+];
+const LIAB_TYPES = [
+  {id:"loan",   label:"Personal Loan",icon:"🏦",color:"#DC2626"},
+  {id:"mort",   label:"Mortgage",     icon:"🏠",color:"#EA580C"},
+  {id:"cc",     label:"Credit Card",  icon:"💳",color:"#7C3AED"},
+  {id:"car",    label:"Car Loan",     icon:"🚗",color:"#0891B2"},
+  {id:"student",label:"Student Loan", icon:"🎓",color:"#2563EB"},
+  {id:"other",  label:"Other Debt",   icon:"📋",color:"#64748B"},
+];
+const ASSET_TYPES = [
+  {id:"fd",    label:"Fixed Deposit",   icon:"🏧",color:"#059669"},
+  {id:"sav",   label:"Savings Account", icon:"🏦",color:"#0891B2"},
+  {id:"prop",  label:"Property",        icon:"🏠",color:"#EA580C"},
+  {id:"car",   label:"Vehicle",         icon:"🚗",color:"#0891B2"},
+  {id:"stock", label:"Stocks / Shares", icon:"📈",color:"#16A34A"},
+  {id:"crypto",label:"Crypto",          icon:"₿", color:"#D97706"},
+  {id:"gold",  label:"Gold / Jewelry",  icon:"💍",color:"#B45309"},
+  {id:"other", label:"Other Asset",     icon:"💎",color:"#64748B"},
+];
+const ACCOUNTS = [
+  {id:"cash",   label:"Cash",   icon:"💵",color:"#059669"},
+  {id:"card",   label:"Card",   icon:"💳",color:"#2563EB"},
+  {id:"savings",label:"Savings",icon:"🏦",color:"#7C3AED"},
+];
+const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const FMONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+const NAV_ITEMS = [
+  {id:"dash",  icon:"⊞",label:"Dashboard"},
+  {id:"ledger",icon:"≡", label:"Ledger"},
+  {id:"assets",icon:"◈", label:"Assets"},
+  {id:"debts", icon:"⊖", label:"Liabilities"},
+  {id:"budget",icon:"◎", label:"Budget"},
+  {id:"bs",    icon:"⊟", label:"Balance Sheet"},
+  {id:"pnl",   icon:"◬", label:"P & L"},
+];
+
+/* ─────────────────────────────────────────────────────────────
+   HELPERS
+───────────────────────────────────────────────────────────── */
+const todayStr = () => new Date().toISOString().slice(0,10);
+const getCat  = (type,id) => (type==="income"?INC_CATS:EXP_CATS).find(c=>c.id===id) || EXP_CATS[7];
+const getAcc  = id => ACCOUNTS.find(a=>a.id===id) || ACCOUNTS[0];
+const getLT   = id => LIAB_TYPES.find(t=>t.id===id) || LIAB_TYPES[5];
+const getAT   = id => ASSET_TYPES.find(t=>t.id===id) || ASSET_TYPES[7];
+const getCur  = code => CURRENCIES.find(c=>c.code===code) || CURRENCIES[0];
+const fmtAmt  = (n, cur) => {
+  const a = Math.abs(n), nd = ["LKR","JPY","INR"].includes(cur.code);
+  return cur.sym + a.toLocaleString("en-US",{minimumFractionDigits:nd?0:2,maximumFractionDigits:nd?0:2});
+};
+
+const CY = new Date().getFullYear();
+const CM = new Date().getMonth();
+const D  = (m,d) => `${CY}-${String(m+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
+
+const SEED_TXN = [];
+const SEED_LIAB = [];
+const SEED_ASSETS = [];
+const SEED_BDG = {};
+
+/* ─────────────────────────────────────────────────────────────
+   REPORT BUILDER
+───────────────────────────────────────────────────────────── */
+function buildReport({txns,assets,liabs,budgets,from,to,cur}){
+  const f = n => fmtAmt(n, cur);
+  const ts = txns.filter(t=>t.date>=from&&t.date<=to);
+  const inc = ts.filter(t=>t.type==="income").reduce((s,t)=>s+t.amount,0);
+  const exp = ts.filter(t=>t.type==="expense").reduce((s,t)=>s+t.amount,0);
+  const tA  = assets.reduce((s,a)=>s+a.value,0);
+  const tL  = liabs.reduce((s,l)=>s+l.remaining,0);
+  const ec={}, ic={};
+  ts.filter(t=>t.type==="expense").forEach(t=>{ec[t.category]=(ec[t.category]||0)+t.amount;});
+  ts.filter(t=>t.type==="income").forEach(t=>{ic[t.category]=(ic[t.category]||0)+t.amount;});
+  const HR="─".repeat(64);
+  return [
+    `╔${"═".repeat(62)}╗`,
+    `║${"  Finance by Self — Personal Financial Report".padEnd(62)}║`,
+    `║  Period: ${from} → ${to}`.padEnd(63)+"║",
+    `║  Currency: ${cur.code}`.padEnd(63)+"║",
+    `║  Generated: ${new Date().toLocaleString()}`.padEnd(63)+"║",
+    `╚${"═".repeat(62)}╝`,
+    "",HR,"  P&L SUMMARY",HR,
+    `  Income      ${f(inc).padStart(24)}`,
+    `  Expenses    ${f(exp).padStart(24)}`,
+    `  ─────────────────────`,
+    `  Net         ${f(inc-exp).padStart(24)}  ${inc>=exp?"▲ PROFIT":"▼ LOSS"}`,
+    `  Savings     ${(inc>0?(((inc-exp)/inc)*100).toFixed(1)+"%":"—").padStart(24)}`,
+    "",HR,"  INCOME",HR,
+    ...INC_CATS.filter(c=>ic[c.id]).map(c=>`  ${c.label.padEnd(28)} ${f(ic[c.id]).padStart(14)}`),
+    "",HR,"  EXPENSES",HR,
+    ...EXP_CATS.filter(c=>ec[c.id]).map(c=>{
+      const b=budgets[c.id]||0;
+      return `  ${c.label.padEnd(24)} ${f(ec[c.id]).padStart(14)}  Budg:${b?f(b):"—"}  Used:${b?((ec[c.id]/b)*100).toFixed(0)+"%":"—"}`;
+    }),
+    "",HR,"  BALANCE SHEET",HR,
+    "  ASSETS",...assets.map(a=>`    ${(getAT(a.type).label+" "+a.name).padEnd(40)} ${f(a.value).padStart(14)}`),
+    `  Total Assets ${f(tA).padStart(20)}`,
+    "","  LIABILITIES",...liabs.map(l=>`    ${(getLT(l.type).label+" "+l.name).padEnd(40)} ${f(l.remaining).padStart(14)}`),
+    `  Total Liab.  ${f(tL).padStart(20)}`,
+    `  Net Worth    ${f(tA-tL).padStart(20)}`,
+    "",HR,"  TRANSACTIONS",HR,
+    ...ts.sort((a,b)=>a.date.localeCompare(b.date))
+       .map(t=>`  ${t.date}  ${t.type.padEnd(8)}  ${getCat(t.type,t.category).label.padEnd(20)}  ${t.type==="income"?"+":"-"}${f(t.amount)}`),
+    "",HR,`  Finance by Self  •  Generated ${new Date().toLocaleDateString()}  •  v1.0.0`,HR,
+  ].join("\n");
+}
+
+/* ─────────────────────────────────────────────────────────────
+   STORAGE HELPERS (window.storage or in-memory fallback)
+───────────────────────────────────────────────────────────── */
+async function storageGet(key) {
+  try { return localStorage.getItem(key); } catch(_) { return null; }
+}
+async function storageSet(key, value) {
+  try { localStorage.setItem(key, value); } catch(_) {}
+}
+
+/* ─────────────────────────────────────────────────────────────
+   REUSABLE COMPONENTS
+───────────────────────────────────────────────────────────── */
+function Field({label,children,T}){
+  return(
+    <div style={{background:T.card2,border:`1px solid ${T.border}`,borderRadius:10,padding:"10px 14px",marginBottom:10}}>
+      <div style={{fontSize:10,color:T.muted,fontWeight:700,letterSpacing:"0.07em",textTransform:"uppercase",marginBottom:5}}>{label}</div>
+      {children}
+    </div>
+  );
+}
+function TxtIn({value,onChange,type="text",placeholder,mono,large,dark}){
+  return(
+    <input type={type} value={value} onChange={onChange} placeholder={placeholder}
+      style={{background:"transparent",border:"none",outline:"none",width:"100%",
+        color:"inherit",fontFamily:mono?"'JetBrains Mono',monospace":"inherit",
+        fontSize:large?26:14,fontWeight:mono||large?600:400,
+        colorScheme:dark?"dark":"light"}}
+    />
+  );
+}
+function Chip({active,color,onClick,children}){
+  return(
+    <button onClick={onClick}
+      style={{background:active?color+"20":"transparent",border:`1px solid ${active?color:"rgba(128,128,128,0.25)"}`,
+        color:active?color:"#888",borderRadius:8,padding:"5px 11px",fontSize:12,fontWeight:600,
+        cursor:"pointer",whiteSpace:"nowrap",transition:"all .15s"}}
+    >{children}</button>
+  );
+}
+function KpiCard({label,value,sub,color,icon,T,onClick}){
+  return(
+    <div onClick={onClick}
+      style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:14,padding:"16px 18px",
+        cursor:onClick?"pointer":"default",boxShadow:`0 1px 4px ${T.sh}`,position:"relative",
+        overflow:"hidden",transition:"box-shadow .2s,border-color .2s"}}
+      onMouseEnter={e=>{if(onClick){e.currentTarget.style.boxShadow=`0 6px 20px ${T.shH}`;e.currentTarget.style.borderColor=color||T.accent;}}}
+      onMouseLeave={e=>{e.currentTarget.style.boxShadow=`0 1px 4px ${T.sh}`;e.currentTarget.style.borderColor=T.border;}}
+    >
+      {icon&&<div style={{position:"absolute",right:14,top:12,fontSize:20,opacity:.1}}>{icon}</div>}
+      <div style={{fontSize:10,color:T.sub,fontWeight:600,letterSpacing:"0.08em",textTransform:"uppercase",marginBottom:7}}>{label}</div>
+      <div style={{fontSize:21,fontWeight:700,fontFamily:"'JetBrains Mono',monospace",color:color||T.text,letterSpacing:"-0.5px",marginBottom:3}}>{value}</div>
+      {sub&&<div style={{fontSize:11,color:T.muted}}>{sub}</div>}
+    </div>
+  );
+}
+function SecH({label,action,onAction,T}){
+  return(
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
+      <span style={{fontSize:11,fontWeight:700,color:T.muted,letterSpacing:"0.08em",textTransform:"uppercase"}}>{label}</span>
+      {action&&<button onClick={onAction} style={{background:"none",border:"none",color:T.acL,fontSize:12,fontWeight:600,cursor:"pointer",padding:0}}>{action}</button>}
+    </div>
+  );
+}
+function PBar({pct,color,h=6,T}){
+  return(
+    <div style={{background:T.track,borderRadius:99,height:h,overflow:"hidden"}}>
+      <div style={{width:`${Math.min(Math.max(pct,0),100)}%`,height:"100%",background:color,borderRadius:99,transition:"width .5s ease"}}/>
+    </div>
+  );
+}
+function PBtn({onClick,children,color,T}){
+  const bg=color||T.accent;
+  return(
+    <button onClick={onClick}
+      style={{width:"100%",background:`linear-gradient(135deg,${bg},${bg}cc)`,border:"none",
+        color:"#fff",borderRadius:10,padding:"12px 0",fontSize:14,fontWeight:600,
+        cursor:"pointer",marginTop:4,fontFamily:"inherit"}}
+    >{children}</button>
+  );
+}
+function Modal({show,onClose,title,width=460,children,T}){
+  if(!show)return null;
+  return(
+    <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.55)",backdropFilter:"blur(4px)",
+        display:"flex",alignItems:"center",justifyContent:"center",zIndex:500,padding:16}}
+      onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div style={{background:T.card,border:`1px solid ${T.border2}`,borderRadius:18,width:"100%",
+          maxWidth:width,padding:24,maxHeight:"92vh",overflowY:"auto",
+          boxShadow:`0 24px 64px ${T.shH}`}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",
+            marginBottom:18,paddingBottom:14,borderBottom:`1px solid ${T.border}`}}>
+          <span style={{fontSize:16,fontWeight:700,color:T.text}}>{title}</span>
+          <button onClick={onClose}
+            style={{background:T.card2,border:`1px solid ${T.border}`,color:T.sub,
+              borderRadius:8,width:30,height:30,cursor:"pointer",fontSize:15,
+              display:"flex",alignItems:"center",justifyContent:"center"}}>✕</button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+function BSRow({label,sub,value,color,indent,T,fmt}){
+  return(
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",
+        padding:"8px 0",borderBottom:`1px solid ${T.border}`,paddingLeft:indent?12:0}}>
+      <div>
+        <div style={{fontSize:indent?12:13,fontWeight:indent?400:600,color:indent?T.dim:T.text}}>{label}</div>
+        {sub&&<div style={{fontSize:10,color:T.muted}}>{sub}</div>}
+      </div>
+      <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:13,fontWeight:600,color:color||T.text}}>{fmt(value)}</span>
+    </div>
+  );
+}
+function BSBlock({title,total,color,icon,children,T,fmt}){
+  return(
+    <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:12,overflow:"hidden",marginBottom:10}}>
+      <div style={{padding:"10px 16px",background:color+"12",borderBottom:`1px solid ${color}20`,
+          display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+        <span style={{fontSize:12,fontWeight:700,color}}>{icon} {title}</span>
+        <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:13,fontWeight:700,color}}>{fmt(total)}</span>
+      </div>
+      <div style={{padding:"0 16px"}}>{children}</div>
+    </div>
+  );
+}
+function PnLRow({label,value,color,indent,T}){
+  return(
+    <div style={{display:"flex",justifyContent:"space-between",padding:"8px 0",
+        borderBottom:`1px solid ${T.border}`,paddingLeft:indent?12:0}}>
+      <span style={{fontSize:indent?12:13,color:indent?T.dim:T.text}}>{label}</span>
+      <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:12,fontWeight:600,color:color||T.text}}>{value}</span>
+    </div>
+  );
+}
+function ThemeToggle({isDark,onToggle,T}){
+  return(
+    <button onClick={onToggle}
+      style={{display:"flex",alignItems:"center",gap:8,padding:"8px 12px",
+        background:T.card2,border:`1px solid ${T.border}`,borderRadius:10,
+        cursor:"pointer",color:T.text,fontSize:12,fontWeight:600,width:"100%",
+        fontFamily:"inherit",transition:"all .2s"}}>
+      <div style={{width:36,height:20,background:isDark?T.accent:"#CBD5E1",
+          borderRadius:99,position:"relative",transition:"background .3s",flexShrink:0}}>
+        <div style={{width:16,height:16,background:"#fff",borderRadius:"50%",
+            position:"absolute",top:2,left:isDark?18:2,transition:"left .3s",
+            boxShadow:"0 1px 4px rgba(0,0,0,.3)"}}/>
+      </div>
+      <span style={{fontSize:14}}>{isDark?"🌙":"☀️"}</span>
+      <span>{isDark?"Dark Mode":"Light Mode"}</span>
+    </button>
+  );
+}
+function DateBar({mode,setMode,month,setMonth,from,setFrom,to,setTo,label,onReport,T}){
+  return(
+    <div style={{display:"flex",flexWrap:"wrap",gap:8,alignItems:"center",
+        padding:"10px 0",borderBottom:`1px solid ${T.border}`,marginBottom:16}}>
+      <div style={{display:"flex",gap:2,background:T.card2,borderRadius:8,padding:3,border:`1px solid ${T.border}`}}>
+        {[["month","Month"],["quarter","Quarter"],["year","Year"],["custom","Custom"]].map(([v,l])=>(
+          <button key={v} onClick={()=>setMode(v)}
+            style={{background:mode===v?T.accent:"transparent",border:"none",
+              color:mode===v?"#fff":T.sub,borderRadius:6,padding:"4px 12px",
+              fontSize:12,fontWeight:600,cursor:"pointer",transition:"all .15s",fontFamily:"inherit"}}>
+            {l}
+          </button>
+        ))}
+      </div>
+      {mode==="month"&&(
+        <div style={{display:"flex",gap:3,flexWrap:"wrap"}}>
+          {MONTHS.map((m,i)=>(
+            <button key={i} onClick={()=>setMonth(i)}
+              style={{background:i===month?T.accent+"18":"transparent",border:`1px solid ${i===month?T.accent:T.border}`,
+                color:i===month?T.accent:T.sub,borderRadius:6,padding:"3px 10px",fontSize:11,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>
+              {m}
+            </button>
+          ))}
+        </div>
+      )}
+      {mode==="custom"&&(
+        <div style={{display:"flex",gap:8,alignItems:"center"}}>
+          <input type="date" value={from} onChange={e=>setFrom(e.target.value)}
+            style={{background:T.card,border:`1px solid ${T.border2}`,color:T.text,
+              borderRadius:8,padding:"4px 10px",fontSize:12,outline:"none",colorScheme:T===DARK?"dark":"light"}}/>
+          <span style={{color:T.muted}}>→</span>
+          <input type="date" value={to} onChange={e=>setTo(e.target.value)}
+            style={{background:T.card,border:`1px solid ${T.border2}`,color:T.text,
+              borderRadius:8,padding:"4px 10px",fontSize:12,outline:"none",colorScheme:T===DARK?"dark":"light"}}/>
+        </div>
+      )}
+      <div style={{marginLeft:"auto",fontSize:11,color:T.sub,background:T.card2,
+          border:`1px solid ${T.border}`,borderRadius:8,padding:"4px 12px",fontWeight:500}}>{label}</div>
+      {onReport&&(
+        <button onClick={onReport}
+          style={{background:T.accent+"15",border:`1px solid ${T.accent}50`,color:T.accent,
+            borderRadius:8,padding:"4px 14px",fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>
+          ↓ Report
+        </button>
+      )}
+    </div>
+  );
+}
+
+/* ─────────────────────────────────────────────────────────────
+   MAIN APP
+───────────────────────────────────────────────────────────── */
+function App({ dark: darkProp, setDark: setDarkProp, user, onLogout }){
+  const[bp,setBp]=useState(()=>window.innerWidth>=1100?"D":window.innerWidth>=640?"T":"M");
+  useEffect(()=>{
+    const h=()=>setBp(window.innerWidth>=1100?"D":window.innerWidth>=640?"T":"M");
+    window.addEventListener("resize",h);return()=>window.removeEventListener("resize",h);
+  },[]);
+  const isD=bp==="D", isT=bp==="T";
+
+  const dark = darkProp ?? false;
+  const setDark = setDarkProp ?? (() => {});
+  const T=dark?DARK:LIGHT;
+
+  const { status: sheetsStatus, syncToSheets, syncFromSheets, sheetsUrl, connect: connectSheets } = { status:'idle', syncToSheets:()=>{}, syncFromSheets:()=>null, sheetsUrl:null, connect:()=>{} };
+  const [sheetsBar, setSheetsBar] = useState(false);
+
+  const drive = useGoogleDrive(user?.email || null);
+
+  const[now,setNow]=useState(new Date());
+  useEffect(()=>{const t=setInterval(()=>setNow(new Date()),1000);return()=>clearInterval(t);},[]);
+  const clock=now.toLocaleTimeString("en-US",{hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:true});
+  const dstr=now.toLocaleDateString("en-US",{weekday:"short",year:"numeric",month:"short",day:"numeric"});
+
+  const sk = user ? `fbs-data-${user.email}` : "fbs-data-guest";
+
+  const[txns,setTxns]     =useState(()=>SEED_TXN);
+  const[liabs,setLiabs]   =useState(()=>SEED_LIAB);
+  const[assets,setAssets] =useState(()=>SEED_ASSETS);
+  const[bdg,setBdg]       =useState(()=>SEED_BDG);
+  const[cur,setCur]       =useState(()=>getCur("LKR"));
+  const[ready,setReady]   =useState(false);
+
+  const fmt=n=>fmtAmt(n,cur);
+
+  useEffect(()=>{
+    storageGet(sk).then(raw=>{
+      if(raw){
+        try{
+          const d=JSON.parse(raw);
+          if(d.txns)   setTxns(d.txns);
+          if(d.liabs)  setLiabs(d.liabs);
+          if(d.assets) setAssets(d.assets);
+          if(d.bdg)    setBdg(d.bdg);
+          if(d.curCode)setCur(getCur(d.curCode));
+          if(d.dark!==undefined)setDark(d.dark);
+        }catch(_){}
+      }
+      setReady(true);
+    });
+  // eslint-disable-next-line
+  },[sk]);
+
+  /* ── AUTO BACKUP toast state ── */
+  const [autoToast, setAutoToast] = useState(null); // {msg, type}
+  const toastTimer = useRef(null);
+  const showToast = useCallback((msg, type='done') => {
+    if(toastTimer.current) clearTimeout(toastTimer.current);
+    setAutoToast({msg, type});
+    toastTimer.current = setTimeout(() => setAutoToast(null), 3500);
+  }, []);
+
+  /* ── AUTO SAVE to localStorage (debounced 1.5s) ── */
+  const saveTimer = useRef(null);
+  useEffect(()=>{
+    if(!ready) return;
+    if(saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(()=>{
+      storageSet(sk, JSON.stringify({txns,liabs,assets,bdg,curCode:cur.code,dark}));
+      showToast('💾 Backup & Storage Created', 'done');
+    }, 1500);
+    return () => clearTimeout(saveTimer.current);
+  },[txns,liabs,assets,bdg,cur,dark,sk,ready]);//eslint-disable-line
+
+  /* ── AUTO EMAIL BACKUP (once per day, silently opens mailto) ── */
+  useEffect(()=>{
+    if(!ready || !user?.email) return;
+    const KEY = `fbs-last-email-backup-${user.email}`;
+    const last = localStorage.getItem(KEY);
+    const now  = Date.now();
+    const ONE_DAY = 86400000;
+    if(last && now - parseInt(last) < ONE_DAY) return; // already backed up today
+    // Wait 10s after app loads before auto-emailing (so user sees the app first)
+    const t = setTimeout(()=>{
+      try {
+        const payload = _serialise({txns,assets,liabs,bdg,curCode:cur.code,dark});
+        const date    = new Date().toISOString().slice(0,10);
+        const fname   = `finance-by-self-${date}.fbsbak`;
+        // Download the file silently
+        _downloadBlob(new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}), fname);
+        // Open email with instructions to attach
+        const subj = encodeURIComponent(`Finance by Self — Auto Backup ${date}`);
+        const body = encodeURIComponent(
+          `Finance by Self — Daily Auto Backup\n` +
+          `━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+          `Date: ${new Date().toLocaleString()}\n` +
+          `User: ${user.name} (${user.email})\n` +
+          `Transactions: ${txns.length}\n` +
+          `Assets: ${assets.length}\n` +
+          `Liabilities: ${liabs.length}\n\n` +
+          `A backup file (${fname}) was downloaded to your device.\n` +
+          `Please attach it to this email and send it to yourself for safekeeping.\n\n` +
+          `To restore: Open Finance by Self → 💾 Backup → Restore Backup → select the .fbsbak file.\n\n` +
+          `— Finance by Self v1.0.0`
+        );
+        window.location.href = `mailto:${user.email}?subject=${subj}&body=${body}`;
+        localStorage.setItem(KEY, String(now));
+        showToast('📧 Daily backup downloaded & email ready', 'done');
+      } catch(e) { /* silent fail */ }
+    }, 10000);
+    return () => clearTimeout(t);
+  },[ready]); //eslint-disable-line
+
+  const[rMode,setRMode]=useState("month");
+  const[rMonth,setRMonth]=useState(CM);
+  const[rFrom,setRFrom]=useState(()=>{const d=new Date();d.setDate(1);return d.toISOString().slice(0,10);});
+  const[rTo,setRTo]=useState(todayStr);
+
+  const{dFrom,dTo}=useMemo(()=>{
+    if(rMode==="custom")return{dFrom:rFrom,dTo:rTo};
+    const y=CY,m=rMonth;
+    if(rMode==="month"){
+      const from=`${y}-${String(m+1).padStart(2,"0")}-01`;
+      const to=`${y}-${String(m+1).padStart(2,"0")}-${new Date(y,m+1,0).getDate()}`;
+      return{dFrom:from,dTo:to};
+    }
+    if(rMode==="quarter"){
+      const q=Math.floor(m/3)*3;
+      const from=`${y}-${String(q+1).padStart(2,"0")}-01`;
+      const to=`${y}-${String(q+3).padStart(2,"0")}-${new Date(y,q+3,0).getDate()}`;
+      return{dFrom:from,dTo:to};
+    }
+    return{dFrom:`${y}-01-01`,dTo:`${y}-12-31`};
+  },[rMode,rMonth,rFrom,rTo]);
+
+  const rLabel=useMemo(()=>{
+    if(rMode==="custom")return`${rFrom} → ${rTo}`;
+    if(rMode==="month")return`${FMONTHS[rMonth]} ${CY}`;
+    if(rMode==="quarter")return`Q${Math.floor(rMonth/3)+1} ${CY}`;
+    return`Full Year ${CY}`;
+  },[rMode,rMonth,rFrom,rTo]);
+
+  const[tab,setTab]         =useState("dash");
+  const[showTx,setShowTx]   =useState(false);
+  const[txF,setTxF]         =useState(()=>({type:"expense",category:"food",account:"cash",amount:"",note:"",date:todayStr()}));
+  const[liabMod,setLiabMod] =useState(null);
+  const[liabF,setLiabF]     =useState(()=>({type:"loan",name:"",total:"",remaining:"",monthly:"",rate:"",start:todayStr(),notes:""}));
+  const[liabDet,setLiabDet] =useState(null);
+  const[assMod,setAssMod]   =useState(null);
+  const[assF,setAssF]       =useState(()=>({type:"fd",name:"",value:"",cost:"",rate:"",mDate:"",bank:"",start:todayStr(),notes:"",loc:"",broker:"",wallet:"",purity:"",yr:""}));
+  const[assDet,setAssDet]   =useState(null);
+  const[editBdg,setEditBdg] =useState(null);
+  const[delConf,setDelConf] =useState(null);
+  const[showCur,setShowCur] =useState(false);
+  const[showRpt,setShowRpt] =useState(false);
+  const[rptFrom,setRptFrom] =useState(()=>{const d=new Date();d.setDate(1);return d.toISOString().slice(0,10);});
+  const[rptTo,setRptTo]     =useState(todayStr);
+  const[rptTxt,setRptTxt]   =useState("");
+  const[showRptV,setShowRptV]=useState(false);
+  const[showAbout,setShowAbout]=useState(false);
+  const[showBackup,setShowBackup]=useState(false);
+  const fileInputRef=useRef(null);
+  const bdgRef=useRef(null);
+
+  const fTxns=useMemo(()=>txns.filter(t=>t.date>=dFrom&&t.date<=dTo),[txns,dFrom,dTo]);
+  const totInc=useMemo(()=>fTxns.filter(t=>t.type==="income").reduce((s,t)=>s+t.amount,0),[fTxns]);
+  const totExp=useMemo(()=>fTxns.filter(t=>t.type==="expense").reduce((s,t)=>s+t.amount,0),[fTxns]);
+  const netCF=totInc-totExp;
+  const savR=totInc>0?(netCF/totInc)*100:0;
+  const expBC=useMemo(()=>{const m={};fTxns.filter(t=>t.type==="expense").forEach(t=>{m[t.category]=(m[t.category]||0)+t.amount;});return m;},[fTxns]);
+  const grpTxns=useMemo(()=>{const m={};fTxns.forEach(t=>{if(!m[t.date])m[t.date]=[];m[t.date].push(t);});return Object.entries(m).sort((a,b)=>b[0].localeCompare(a[0]));},[fTxns]);
+  const acBal=useMemo(()=>{const m={};ACCOUNTS.forEach(a=>m[a.id]=0);txns.forEach(t=>{m[t.account]+=(t.type==="income"?t.amount:-t.amount);});return m;},[txns]);
+  const totCash=useMemo(()=>Object.values(acBal).reduce((s,v)=>s+v,0),[acBal]);
+  const totAss=useMemo(()=>assets.reduce((s,a)=>s+a.value,0),[assets]);
+  const totLiab=useMemo(()=>liabs.reduce((s,l)=>s+l.remaining,0),[liabs]);
+  const totGain=useMemo(()=>assets.reduce((s,a)=>s+(a.value-(a.cost||a.value)),0),[assets]);
+  const totMoPay=useMemo(()=>liabs.reduce((s,l)=>s+l.monthly,0),[liabs]);
+  const netWorth=totCash+totAss-totLiab;
+  const equity=totCash+totAss-totLiab;
+
+  const mPnl=useMemo(()=>MONTHS.map((_,mi)=>{
+    const t=txns.filter(t=>{const d=new Date(t.date);return d.getMonth()===mi&&d.getFullYear()===CY;});
+    const i=t.filter(t=>t.type==="income").reduce((s,t)=>s+t.amount,0);
+    const e=t.filter(t=>t.type==="expense").reduce((s,t)=>s+t.amount,0);
+    return{m:MONTHS[mi],i,e,n:i-e};
+  }),[txns]);
+  const ytdI=useMemo(()=>mPnl.reduce((s,m)=>s+m.i,0),[mPnl]);
+  const ytdE=useMemo(()=>mPnl.reduce((s,m)=>s+m.e,0),[mPnl]);
+  const ytdN=ytdI-ytdE;
+  const incBCYr=useMemo(()=>{const m={};txns.filter(t=>t.type==="income"&&new Date(t.date).getFullYear()===CY).forEach(t=>{m[t.category]=(m[t.category]||0)+t.amount;});return m;},[txns]);
+  const expBCYr=useMemo(()=>{const m={};txns.filter(t=>t.type==="expense"&&new Date(t.date).getFullYear()===CY).forEach(t=>{m[t.category]=(m[t.category]||0)+t.amount;});return m;},[txns]);
+
+  const backup = useBackup({
+    txns, assets, liabs, bdg, curCode: cur.code, dark,
+    setTxns, setAssets, setLiabs, setBdg,
+    setCur, setDark, getCur,
+    driveToken: null, driveFolderId: null,
+  });
+
+  const mxBar=Math.max(...mPnl.map(m=>Math.max(m.i,m.e,1)));
+
+  const navTo=id=>{setTab(id);setLiabDet(null);setAssDet(null);};
+
+  const addTx=()=>{
+    if(!txF.amount||isNaN(+txF.amount))return;
+    setTxns(p=>[{...txF,id:Date.now(),amount:+txF.amount},...p]);
+    setShowTx(false);
+    setTxF({type:"expense",category:"food",account:"cash",amount:"",note:"",date:todayStr()});
+  };
+
+  const saveLiab=()=>{
+    const p={...liabF,total:+liabF.total||0,remaining:+liabF.remaining||0,monthly:+liabF.monthly||0,rate:+liabF.rate||0};
+    if(!p.name||!p.total)return;
+    if(liabMod==="add")setLiabs(prev=>[{...p,id:Date.now()},...prev]);
+    else setLiabs(prev=>prev.map(l=>l.id===liabMod.id?{...l,...p}:l));
+    setLiabMod(null);
+  };
+
+  const saveAss=()=>{
+    const p={...assF,value:+assF.value||0,cost:+assF.cost||0,rate:+assF.rate||0};
+    if(!p.name||!p.value)return;
+    if(assMod==="add")setAssets(prev=>[{...p,id:Date.now()},...prev]);
+    else setAssets(prev=>prev.map(a=>a.id===assMod.id?{...a,...p}:a));
+    setAssMod(null);
+  };
+
+  const doDelete=()=>{
+    if(!delConf)return;
+    if(delConf.t==="liab"){setLiabs(p=>p.filter(l=>l.id!==delConf.id));setLiabDet(null);}
+    if(delConf.t==="ass") {setAssets(p=>p.filter(a=>a.id!==delConf.id));setAssDet(null);}
+    setDelConf(null);
+  };
+
+  const lf=(k,v)=>setLiabF(f=>({...f,[k]:v}));
+  const af=(k,v)=>setAssF(f=>({...f,[k]:v}));
+
+  const dbProps={mode:rMode,setMode:setRMode,month:rMonth,setMonth:setRMonth,from:rFrom,setFrom:setRFrom,to:rTo,setTo:setRTo,label:rLabel,onReport:()=>setShowRpt(true),T};
+
+  /* ═══ PANEL: DASHBOARD ═══ */
+  const PanelDash=(
+    <div>
+      <DateBar {...dbProps}/>
+      <div style={{display:"grid",gridTemplateColumns:isD?"repeat(4,1fr)":isT?"repeat(2,1fr)":"repeat(2,1fr)",gap:12,marginBottom:12}}>
+        <KpiCard T={T} label="Net Worth"    value={`${netWorth<0?"-":""}${fmt(netWorth)}`}        color={netWorth>=0?T.green:T.red}  icon="🏦" sub={`${cur.flag} ${cur.name}`}/>
+        <KpiCard T={T} label="Net Cashflow" value={`${netCF>=0?"+":"-"}${fmt(netCF)}`}            color={netCF>=0?T.green:T.red}     icon="💸" sub={rLabel}/>
+        <KpiCard T={T} label="Total Assets" value={fmt(totCash+totAss)}  color={T.teal}  icon="💎" sub={`${assets.length} assets`}  onClick={()=>navTo("assets")}/>
+        <KpiCard T={T} label="Liabilities"  value={fmt(totLiab)}         color={T.amber} icon="⚖️" sub={`${liabs.length} debts`}    onClick={()=>navTo("debts")}/>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:isD?"repeat(3,1fr)":isT?"repeat(3,1fr)":"1fr",gap:12,marginBottom:12}}>
+        <KpiCard T={T} label="Income"       value={fmt(totInc)}   color={T.green} icon="▲" sub={rLabel}/>
+        <KpiCard T={T} label="Expenses"     value={fmt(totExp)}   color={T.red}   icon="▼" sub={rLabel}/>
+        <KpiCard T={T} label="Savings Rate" value={`${savR.toFixed(1)}%`} color={savR>20?T.green:savR>0?T.amber:T.red} icon="📊" sub="of income saved"/>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:isD?"1fr 1fr":"1fr",gap:12,marginBottom:12}}>
+        <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:14,padding:18,boxShadow:`0 1px 4px ${T.sh}`}}>
+          <SecH T={T} label="Monthly Income vs Expense"/>
+          <div style={{display:"flex",alignItems:"flex-end",gap:4,height:120,marginBottom:8}}>
+            {mPnl.map((m,i)=>{
+              const iH=mxBar?(m.i/mxBar)*100:0, eH=mxBar?(m.e/mxBar)*100:0;
+              const active=rMode==="month"&&i===rMonth;
+              return(
+                <div key={i} onClick={()=>{setRMonth(i);setRMode("month");}}
+                  style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",cursor:"pointer",opacity:active?1:0.5,transition:"opacity .15s"}}
+                  onMouseEnter={e=>e.currentTarget.style.opacity="1"}
+                  onMouseLeave={e=>e.currentTarget.style.opacity=active?"1":"0.5"}>
+                  <div style={{display:"flex",alignItems:"flex-end",gap:1.5,height:100,width:"100%"}}>
+                    <div style={{flex:1,background:active?T.green:T.green+"70",borderRadius:"3px 3px 0 0",height:`${iH}%`,minHeight:m.i?2:0}}/>
+                    <div style={{flex:1,background:active?T.red:T.red+"70",  borderRadius:"3px 3px 0 0",height:`${eH}%`,minHeight:m.e?2:0}}/>
+                  </div>
+                  <div style={{fontSize:8,color:active?T.accent:T.muted,marginTop:3,fontWeight:active?700:400}}>{m.m}</div>
+                </div>
+              );
+            })}
+          </div>
+          <div style={{display:"flex",gap:14,justifyContent:"center"}}>
+            {[[T.green,"Income"],[T.red,"Expense"]].map(([c,l])=>(
+              <div key={l} style={{display:"flex",alignItems:"center",gap:5,fontSize:10,color:T.sub}}>
+                <div style={{width:8,height:8,background:c,borderRadius:2}}/>{l}
+              </div>
+            ))}
+          </div>
+        </div>
+        <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:14,padding:18,boxShadow:`0 1px 4px ${T.sh}`}}>
+          <SecH T={T} label="Expense Breakdown" action="View All" onAction={()=>navTo("ledger")}/>
+          {EXP_CATS.filter(c=>expBC[c.id]).sort((a,b)=>(expBC[b.id]||0)-(expBC[a.id]||0)).slice(0,6).map(cat=>{
+            const amt=expBC[cat.id]||0, pct=totExp?(amt/totExp)*100:0;
+            return(
+              <div key={cat.id} style={{marginBottom:10}}>
+                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:4}}>
+                  <div style={{display:"flex",alignItems:"center",gap:6}}>
+                    <span style={{fontSize:13}}>{cat.icon}</span>
+                    <span style={{fontSize:12,color:T.dim}}>{cat.label}</span>
+                  </div>
+                  <span style={{fontSize:12,fontFamily:"'JetBrains Mono',monospace",fontWeight:600,color:T.text}}>{fmt(amt)}</span>
+                </div>
+                <PBar T={T} pct={pct} color={cat.color}/>
+              </div>
+            );
+          })}
+          {!Object.keys(expBC).length&&<p style={{color:T.muted,fontSize:12,textAlign:"center",margin:"20px 0"}}>No expenses in period</p>}
+        </div>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:isD?"300px 1fr":"1fr",gap:12}}>
+        <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:14,padding:18,boxShadow:`0 1px 4px ${T.sh}`}}>
+          <SecH T={T} label="Accounts"/>
+          {ACCOUNTS.map(acc=>(
+            <div key={acc.id} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"9px 0",borderBottom:`1px solid ${T.border}`}}>
+              <div style={{display:"flex",alignItems:"center",gap:9}}>
+                <div style={{width:32,height:32,borderRadius:8,background:acc.color+"18",display:"flex",alignItems:"center",justifyContent:"center",fontSize:14}}>{acc.icon}</div>
+                <span style={{fontSize:13,color:T.dim}}>{acc.label}</span>
+              </div>
+              <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:13,fontWeight:700,color:acBal[acc.id]>=0?T.green:T.red}}>
+                {acBal[acc.id]<0?"-":""}{fmt(acBal[acc.id])}
+              </span>
+            </div>
+          ))}
+          <div style={{display:"flex",justifyContent:"space-between",paddingTop:10}}>
+            <span style={{fontSize:11,fontWeight:700,color:T.sub}}>TOTAL CASH</span>
+            <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:13,fontWeight:700,color:T.acL}}>{fmt(totCash)}</span>
+          </div>
+        </div>
+        <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:14,padding:18,boxShadow:`0 1px 4px ${T.sh}`}}>
+          <SecH T={T} label="Recent Transactions" action="View All" onAction={()=>navTo("ledger")}/>
+          {fTxns.slice(0,8).map(t=>{
+            const cat=getCat(t.type,t.category), acc=getAcc(t.account);
+            return(
+              <div key={t.id} style={{display:"flex",alignItems:"center",gap:10,padding:"8px 0",borderBottom:`1px solid ${T.border}`}}>
+                <div style={{width:32,height:32,borderRadius:8,background:cat.color+"18",display:"flex",alignItems:"center",justifyContent:"center",fontSize:13,flexShrink:0}}>{cat.icon}</div>
+                <div style={{flex:1,minWidth:0}}>
+                  <div style={{fontSize:13,fontWeight:500,color:T.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{t.note||cat.label}</div>
+                  <div style={{fontSize:10,color:T.muted}}>{cat.label} · {acc.label} · {t.date}</div>
+                </div>
+                <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:13,fontWeight:700,color:t.type==="income"?T.green:T.red,flexShrink:0}}>
+                  {t.type==="income"?"+":"-"}{fmt(t.amount)}
+                </span>
+              </div>
+            );
+          })}
+          {!fTxns.length&&<p style={{color:T.muted,fontSize:12,textAlign:"center",margin:"20px 0"}}>No transactions in period</p>}
+        </div>
+      </div>
+    </div>
+  );
+
+  /* ═══ PANEL: LEDGER ═══ */
+  const PanelLedger=(
+    <div>
+      <DateBar {...dbProps}/>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10,marginBottom:12}}>
+        <KpiCard T={T} label="Income"  value={fmt(totInc)}  color={T.green} icon="▲"/>
+        <KpiCard T={T} label="Expense" value={fmt(totExp)}  color={T.red}   icon="▼"/>
+        <KpiCard T={T} label="Net"     value={`${netCF>=0?"+":"-"}${fmt(netCF)}`} color={netCF>=0?T.green:T.red} icon="="/>
+      </div>
+      {!grpTxns.length&&<p style={{color:T.muted,textAlign:"center",padding:"40px 0",fontSize:13}}>No transactions in selected period</p>}
+      {grpTxns.map(([date,dayTxns])=>{
+        const dI=dayTxns.filter(t=>t.type==="income").reduce((s,t)=>s+t.amount,0);
+        const dE=dayTxns.filter(t=>t.type==="expense").reduce((s,t)=>s+t.amount,0);
+        const d=new Date(date+"T00:00:00");
+        return(
+          <div key={date} style={{marginBottom:14}}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}>
+              <span style={{fontSize:12,fontWeight:600,color:T.dim}}>{d.toLocaleDateString("en-US",{weekday:"long",month:"long",day:"numeric"})}</span>
+              <div style={{display:"flex",gap:10,fontSize:11,fontFamily:"'JetBrains Mono',monospace"}}>
+                {dI>0&&<span style={{color:T.green}}>+{fmt(dI)}</span>}
+                {dE>0&&<span style={{color:T.red}}>-{fmt(dE)}</span>}
+              </div>
+            </div>
+            <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:12,overflow:"hidden"}}>
+              {dayTxns.map((t,i)=>{
+                const cat=getCat(t.type,t.category), acc=getAcc(t.account);
+                return(
+                  <div key={t.id} style={{display:"flex",alignItems:"center",gap:10,padding:"10px 14px",borderBottom:i<dayTxns.length-1?`1px solid ${T.border}`:"none"}}>
+                    <div style={{width:34,height:34,borderRadius:9,background:cat.color+"18",display:"flex",alignItems:"center",justifyContent:"center",fontSize:14,flexShrink:0}}>{cat.icon}</div>
+                    <div style={{flex:1,minWidth:0}}>
+                      <div style={{fontSize:13,fontWeight:500,color:T.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{t.note||cat.label}</div>
+                      <div style={{fontSize:10,color:T.muted}}>{cat.label} · {acc.icon} {acc.label}</div>
+                    </div>
+                    <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:13,fontWeight:700,color:t.type==="income"?T.green:T.red}}>
+                      {t.type==="income"?"+":"-"}{fmt(t.amount)}
+                    </span>
+                    <button onClick={()=>setTxns(p=>p.filter(x=>x.id!==t.id))}
+                      style={{background:"none",border:"none",color:T.muted,cursor:"pointer",fontSize:16,lineHeight:1,padding:"0 0 0 6px"}}>×</button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+
+  /* ═══ PANEL: ASSETS ═══ */
+  const PanelAssets=(()=>{
+    if(assDet){
+      const a=assets.find(x=>x.id===assDet.id)||assDet, at=getAT(a.type);
+      const gain=a.value-(a.cost||a.value), gPct=a.cost?((gain/a.cost)*100):0;
+      return(
+        <div>
+          <button onClick={()=>setAssDet(null)} style={{background:"none",border:"none",color:T.acL,fontSize:13,fontWeight:600,cursor:"pointer",marginBottom:14,padding:0}}>← Back to Assets</button>
+          <div style={{background:T.hg,border:`1px solid ${at.color}30`,borderRadius:16,padding:20,marginBottom:14}}>
+            <div style={{display:"flex",alignItems:"center",gap:14,marginBottom:16}}>
+              <div style={{width:50,height:50,borderRadius:13,background:at.color+"20",display:"flex",alignItems:"center",justifyContent:"center",fontSize:24}}>{at.icon}</div>
+              <div>
+                <div style={{fontSize:19,fontWeight:700,color:T.text}}>{a.name}</div>
+                <div style={{fontSize:12,color:T.sub}}>{at.label}{a.rate?` · ${a.rate}% p.a.`:""}</div>
+              </div>
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"repeat(2,1fr)",gap:10}}>
+              {[["Current Value",fmt(a.value),T.green],["Purchase Price",a.cost?fmt(a.cost):"—",T.dim],["Gain / Loss",`${gain>=0?"+":"-"}${fmt(gain)}`,gain>=0?T.green:T.red],["Return",`${gPct>=0?"+":""}${gPct.toFixed(2)}%`,gain>=0?T.green:T.red]].map(([k,v,c])=>(
+                <div key={k} style={{background:T.card2,borderRadius:10,padding:12}}>
+                  <div style={{fontSize:9,color:T.muted,fontWeight:600,textTransform:"uppercase",letterSpacing:".07em",marginBottom:5}}>{k}</div>
+                  <div style={{fontSize:15,fontWeight:700,fontFamily:"'JetBrains Mono',monospace",color:c}}>{v}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+          <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:12,padding:14,marginBottom:12}}>
+            {[["Bank/Broker",a.bank||a.broker||"—"],["Location",a.loc||"—"],["Matures",a.mDate||"—"],["Started",a.start||"—"],["Notes",a.notes||"—"]].filter(([,v])=>v&&v!=="—").map(([k,v])=>(
+              <div key={k} style={{display:"flex",justifyContent:"space-between",padding:"7px 0",borderBottom:`1px solid ${T.border}`}}>
+                <span style={{fontSize:11,color:T.muted,fontWeight:600,textTransform:"uppercase",letterSpacing:".06em"}}>{k}</span>
+                <span style={{fontSize:13,color:T.dim}}>{v}</span>
+              </div>
+            ))}
+          </div>
+          <div style={{display:"flex",gap:10}}>
+            <button onClick={()=>{setAssF({...a,value:String(a.value),cost:String(a.cost||""),rate:String(a.rate||"")});setAssMod(a);setAssDet(null);}} style={{flex:1,background:T.accent+"18",border:`1px solid ${T.accent}50`,color:T.accent,borderRadius:10,padding:12,fontSize:13,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>Edit Asset</button>
+            <button onClick={()=>setDelConf({t:"ass",id:a.id})} style={{flex:1,background:T.red+"12",border:`1px solid ${T.red}40`,color:T.red,borderRadius:10,padding:12,fontSize:13,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>Delete</button>
+          </div>
+        </div>
+      );
+    }
+    return(
+      <div>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10,marginBottom:12}}>
+          <KpiCard T={T} label="Total Value"     value={fmt(totCash+totAss)} color={T.green}/>
+          <KpiCard T={T} label="Unrealised Gain" value={`${totGain>=0?"+":"-"}${fmt(totGain)}`} color={totGain>=0?T.green:T.red}/>
+          <KpiCard T={T} label="Assets Count"    value={assets.length} color={T.purple}/>
+        </div>
+        <button onClick={()=>{setAssF({type:"fd",name:"",value:"",cost:"",rate:"",mDate:"",bank:"",start:todayStr(),notes:"",loc:"",broker:"",wallet:"",purity:"",yr:""});setAssMod("add");}}
+          style={{width:"100%",background:T.green+"12",border:`1px dashed ${T.green}50`,color:T.green,borderRadius:12,padding:12,fontSize:13,fontWeight:600,cursor:"pointer",marginBottom:12,fontFamily:"inherit"}}>
+          + Add New Asset
+        </button>
+        <div style={{display:"grid",gridTemplateColumns:isD?"repeat(2,1fr)":"1fr",gap:10}}>
+          {assets.map(a=>{
+            const at=getAT(a.type),gain=a.value-(a.cost||a.value),gPct=a.cost?((gain/a.cost)*100):0;
+            return(
+              <div key={a.id} style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:12,padding:16,cursor:"pointer",transition:"all .2s",boxShadow:`0 1px 3px ${T.sh}`}}
+                onMouseEnter={e=>{e.currentTarget.style.borderColor=at.color+"60";e.currentTarget.style.boxShadow=`0 6px 20px ${T.shH}`;}}
+                onMouseLeave={e=>{e.currentTarget.style.borderColor=T.border;e.currentTarget.style.boxShadow=`0 1px 3px ${T.sh}`;}}
+                onClick={()=>setAssDet(a)}>
+                <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
+                  <div style={{display:"flex",alignItems:"center",gap:10}}>
+                    <div style={{width:38,height:38,borderRadius:10,background:at.color+"18",display:"flex",alignItems:"center",justifyContent:"center",fontSize:17}}>{at.icon}</div>
+                    <div>
+                      <div style={{fontSize:13,fontWeight:600,color:T.text}}>{a.name}</div>
+                      <div style={{fontSize:10,color:T.muted}}>{at.label}{a.rate?` · ${a.rate}%`:""}{a.bank?` · ${a.bank}`:""}</div>
+                    </div>
+                  </div>
+                  <div style={{textAlign:"right"}}>
+                    <div style={{fontSize:15,fontWeight:700,fontFamily:"'JetBrains Mono',monospace",color:T.green}}>{fmt(a.value)}</div>
+                    {a.cost>0&&<div style={{fontSize:10,color:gain>=0?T.green:T.red}}>{gain>=0?"+":"-"}{fmt(gain)} ({gPct.toFixed(1)}%)</div>}
+                  </div>
+                </div>
+                {a.mDate&&<div style={{fontSize:10,color:T.muted,marginBottom:10}}>📅 Matures: {a.mDate}</div>}
+                <div style={{display:"flex",gap:8}} onClick={e=>e.stopPropagation()}>
+                  <button onClick={()=>{setAssF({...a,value:String(a.value),cost:String(a.cost||""),rate:String(a.rate||"")});setAssMod(a);}} style={{flex:1,background:T.accent+"14",border:`1px solid ${T.accent}40`,color:T.accent,borderRadius:8,padding:"6px 0",fontSize:11,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>Edit</button>
+                  <button onClick={()=>setDelConf({t:"ass",id:a.id})} style={{flex:1,background:T.red+"10",border:`1px solid ${T.red}35`,color:T.red,borderRadius:8,padding:"6px 0",fontSize:11,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>Delete</button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        {!assets.length&&<p style={{color:T.muted,textAlign:"center",padding:"40px 0",fontSize:13}}>No assets added yet</p>}
+      </div>
+    );
+  })();
+
+  /* ═══ PANEL: LIABILITIES ═══ */
+  const PanelDebts=(()=>{
+    if(liabDet){
+      const l=liabs.find(x=>x.id===liabDet.id)||liabDet, lt=getLT(l.type);
+      const paidPct=l.total?Math.min(((l.total-l.remaining)/l.total)*100,100):0;
+      return(
+        <div>
+          <button onClick={()=>setLiabDet(null)} style={{background:"none",border:"none",color:T.acL,fontSize:13,fontWeight:600,cursor:"pointer",marginBottom:14,padding:0}}>← Back</button>
+          <div style={{background:T.hg,border:`1px solid ${lt.color}30`,borderRadius:16,padding:20,marginBottom:14}}>
+            <div style={{display:"flex",alignItems:"center",gap:14,marginBottom:16}}>
+              <div style={{width:50,height:50,borderRadius:13,background:lt.color+"20",display:"flex",alignItems:"center",justifyContent:"center",fontSize:24}}>{lt.icon}</div>
+              <div>
+                <div style={{fontSize:19,fontWeight:700,color:T.text}}>{l.name}</div>
+                <div style={{fontSize:12,color:T.sub}}>{lt.label} · {l.rate}% p.a.</div>
+              </div>
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"repeat(2,1fr)",gap:10,marginBottom:14}}>
+              {[["Total",fmt(l.total)],["Remaining",fmt(l.remaining)],["Monthly",fmt(l.monthly)],["Months Left",l.monthly?Math.ceil(l.remaining/l.monthly):"—"]].map(([k,v])=>(
+                <div key={k} style={{background:T.card2,borderRadius:10,padding:12}}>
+                  <div style={{fontSize:9,color:T.muted,fontWeight:600,textTransform:"uppercase",letterSpacing:".07em",marginBottom:5}}>{k}</div>
+                  <div style={{fontSize:15,fontWeight:700,fontFamily:"'JetBrains Mono',monospace",color:T.text}}>{v}</div>
+                </div>
+              ))}
+            </div>
+            <div style={{fontSize:11,color:T.muted,fontWeight:600,marginBottom:5}}>PAYOFF PROGRESS · {paidPct.toFixed(1)}%</div>
+            <PBar T={T} pct={paidPct} color={lt.color} h={10}/>
+            <div style={{display:"flex",justifyContent:"space-between",fontSize:11,marginTop:5}}>
+              <span style={{color:T.green}}>Paid: {fmt(l.total-l.remaining)}</span>
+              <span style={{color:T.red}}>Left: {fmt(l.remaining)}</span>
+            </div>
+          </div>
+          {l.notes&&<div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:10,padding:14,marginBottom:12,fontSize:13,color:T.dim}}>{l.notes}</div>}
+          <div style={{display:"flex",gap:10}}>
+            <button onClick={()=>{setLiabF({...l,total:String(l.total),remaining:String(l.remaining),monthly:String(l.monthly),rate:String(l.rate)});setLiabMod(l);setLiabDet(null);}} style={{flex:1,background:T.accent+"18",border:`1px solid ${T.accent}50`,color:T.accent,borderRadius:10,padding:12,fontSize:13,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>Edit</button>
+            <button onClick={()=>setDelConf({t:"liab",id:l.id})} style={{flex:1,background:T.red+"12",border:`1px solid ${T.red}40`,color:T.red,borderRadius:10,padding:12,fontSize:13,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>Delete</button>
+          </div>
+        </div>
+      );
+    }
+    return(
+      <div>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10,marginBottom:12}}>
+          <KpiCard T={T} label="Total Debt"  value={fmt(totLiab)}  color={T.red}/>
+          <KpiCard T={T} label="Monthly Due" value={fmt(totMoPay)} color={T.amber}/>
+          <KpiCard T={T} label="Debt Count"  value={liabs.length}  color={T.purple}/>
+        </div>
+        <button onClick={()=>{setLiabF({type:"loan",name:"",total:"",remaining:"",monthly:"",rate:"",start:todayStr(),notes:""});setLiabMod("add");}}
+          style={{width:"100%",background:T.red+"10",border:`1px dashed ${T.red}45`,color:T.red,borderRadius:12,padding:12,fontSize:13,fontWeight:600,cursor:"pointer",marginBottom:12,fontFamily:"inherit"}}>
+          + Add New Liability
+        </button>
+        <div style={{display:"grid",gridTemplateColumns:isD?"repeat(2,1fr)":"1fr",gap:10}}>
+          {liabs.map(l=>{
+            const lt=getLT(l.type), paidPct=l.total?Math.min(((l.total-l.remaining)/l.total)*100,100):0;
+            return(
+              <div key={l.id} style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:12,padding:16,cursor:"pointer",transition:"all .2s",boxShadow:`0 1px 3px ${T.sh}`}}
+                onMouseEnter={e=>{e.currentTarget.style.borderColor=lt.color+"60";e.currentTarget.style.boxShadow=`0 6px 20px ${T.shH}`;}}
+                onMouseLeave={e=>{e.currentTarget.style.borderColor=T.border;e.currentTarget.style.boxShadow=`0 1px 3px ${T.sh}`;}}
+                onClick={()=>setLiabDet(l)}>
+                <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
+                  <div style={{display:"flex",alignItems:"center",gap:10}}>
+                    <div style={{width:38,height:38,borderRadius:10,background:lt.color+"18",display:"flex",alignItems:"center",justifyContent:"center",fontSize:17}}>{lt.icon}</div>
+                    <div>
+                      <div style={{fontSize:13,fontWeight:600,color:T.text}}>{l.name}</div>
+                      <div style={{fontSize:10,color:T.muted}}>{lt.label} · {l.rate}% p.a.</div>
+                    </div>
+                  </div>
+                  <div style={{textAlign:"right"}}>
+                    <div style={{fontSize:15,fontWeight:700,fontFamily:"'JetBrains Mono',monospace",color:T.red}}>{fmt(l.remaining)}</div>
+                    <div style={{fontSize:10,color:T.muted}}>Monthly: {fmt(l.monthly)}</div>
+                  </div>
+                </div>
+                <PBar T={T} pct={paidPct} color={lt.color}/>
+                <div style={{fontSize:10,color:T.muted,marginTop:4,marginBottom:10}}>{paidPct.toFixed(0)}% paid</div>
+                <div style={{display:"flex",gap:8}} onClick={e=>e.stopPropagation()}>
+                  <button onClick={()=>{setLiabF({...l,total:String(l.total),remaining:String(l.remaining),monthly:String(l.monthly),rate:String(l.rate)});setLiabMod(l);}} style={{flex:1,background:T.accent+"14",border:`1px solid ${T.accent}40`,color:T.accent,borderRadius:8,padding:"6px 0",fontSize:11,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>Edit</button>
+                  <button onClick={()=>setDelConf({t:"liab",id:l.id})} style={{flex:1,background:T.red+"10",border:`1px solid ${T.red}35`,color:T.red,borderRadius:8,padding:"6px 0",fontSize:11,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>Delete</button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        {!liabs.length&&<p style={{color:T.muted,textAlign:"center",padding:"40px 0",fontSize:13}}>No liabilities added</p>}
+      </div>
+    );
+  })();
+
+  /* ═══ PANEL: BUDGET ═══ */
+  const PanelBudget=(
+    <div>
+      <DateBar {...dbProps}/>
+      <div style={{display:"grid",gridTemplateColumns:isD?"repeat(2,1fr)":"1fr",gap:10}}>
+        {EXP_CATS.map(cat=>{
+          const spent=expBC[cat.id]||0, budget=bdg[cat.id]||0, pct=budget?(spent/budget)*100:0, over=budget&&spent>budget;
+          return(
+            <div key={cat.id} style={{background:T.card,border:`1px solid ${over?T.red+"50":T.border}`,borderRadius:12,padding:16,boxShadow:`0 1px 3px ${T.sh}`}}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
+                <div style={{display:"flex",alignItems:"center",gap:10}}>
+                  <span style={{fontSize:20}}>{cat.icon}</span>
+                  <div>
+                    <div style={{fontSize:13,fontWeight:600,color:T.text}}>{cat.label}</div>
+                    <div style={{fontSize:10,color:T.muted}}>{budget?`${fmt(spent)} of ${fmt(budget)}`:`Spent: ${fmt(spent)}`}</div>
+                  </div>
+                </div>
+                <button onClick={()=>setEditBdg(cat.id)} style={{background:T.accent+"14",border:`1px solid ${T.accent}40`,color:T.accent,borderRadius:7,padding:"4px 10px",fontSize:11,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>
+                  {budget?"Edit":"Set"}
+                </button>
+              </div>
+              {budget>0&&(
+                <>
+                  <PBar T={T} pct={pct} color={over?T.red:cat.color} h={8}/>
+                  <div style={{fontSize:11,color:over?T.red:T.muted,marginTop:5}}>
+                    {over?`⚠ Over budget by ${fmt(spent-budget)}`:`${fmt(budget-spent)} remaining · ${pct.toFixed(0)}% used`}
+                  </div>
+                </>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  /* ═══ PANEL: BALANCE SHEET ═══ */
+  const PanelBS=(
+    <div>
+      <div style={{background:T.hg,border:`1px solid ${T.hb}`,borderRadius:16,padding:20,marginBottom:14}}>
+        <div style={{fontSize:10,color:T.muted,fontWeight:700,letterSpacing:".1em",textTransform:"uppercase",marginBottom:4}}>Personal Balance Sheet · Net Equity</div>
+        <div style={{fontSize:isD?34:26,fontWeight:700,fontFamily:"'JetBrains Mono',monospace",color:equity>=0?T.green:T.red,letterSpacing:"-1px"}}>
+          {equity<0?"-":""}{fmt(equity)}
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10,marginTop:14}}>
+          {[["Cash",totCash,T.acL],["Assets",totAss,T.green],["Liabilities",totLiab,T.red]].map(([k,v,c])=>(
+            <div key={k} style={{background:T.card2,borderRadius:10,padding:10,textAlign:"center"}}>
+              <div style={{fontSize:9,color:T.sub,fontWeight:700,textTransform:"uppercase",marginBottom:4}}>{k}</div>
+              <div style={{fontSize:14,fontWeight:700,fontFamily:"'JetBrains Mono',monospace",color:c}}>{fmt(v)}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:isD?"1fr 1fr":"1fr",gap:14}}>
+        <div>
+          <SecH T={T} label="Assets"/>
+          <BSBlock T={T} fmt={fmt} title="Cash & Accounts" total={totCash} color={T.acL} icon="💵">
+            {ACCOUNTS.map(a=><BSRow key={a.id} T={T} fmt={fmt} label={`${a.icon} ${a.label}`} value={acBal[a.id]||0} color={T.acL} indent/>)}
+          </BSBlock>
+          {ASSET_TYPES.filter(at=>assets.some(a=>a.type===at.id)).map(at=>{
+            const grp=assets.filter(a=>a.type===at.id), tot=grp.reduce((s,a)=>s+a.value,0);
+            return(
+              <BSBlock key={at.id} T={T} fmt={fmt} title={at.label} total={tot} color={at.color} icon={at.icon}>
+                {grp.map(a=>{
+                  const g=a.value-(a.cost||a.value);
+                  return <BSRow key={a.id} T={T} fmt={fmt} label={a.name} sub={a.cost?`Cost:${fmt(a.cost)} · Gain:${g>=0?"+":""}${fmt(g)}`:"No cost basis"} value={a.value} color={at.color} indent/>;
+                })}
+              </BSBlock>
+            );
+          })}
+          <div style={{background:T.green+"14",border:`1px solid ${T.green}40`,borderRadius:10,padding:"11px 16px",display:"flex",justifyContent:"space-between"}}>
+            <span style={{fontWeight:700,color:T.green,fontSize:13}}>TOTAL ASSETS</span>
+            <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:14,fontWeight:700,color:T.green}}>{fmt(totCash+totAss)}</span>
+          </div>
+        </div>
+        <div>
+          <SecH T={T} label="Liabilities & Equity"/>
+          {LIAB_TYPES.filter(lt=>liabs.some(l=>l.type===lt.id)).map(lt=>{
+            const grp=liabs.filter(l=>l.type===lt.id), tot=grp.reduce((s,l)=>s+l.remaining,0);
+            return(
+              <BSBlock key={lt.id} T={T} fmt={fmt} title={lt.label} total={tot} color={lt.color} icon={lt.icon}>
+                {grp.map(l=><BSRow key={l.id} T={T} fmt={fmt} label={l.name} sub={`${l.rate}% p.a. · Monthly:${fmt(l.monthly)}`} value={l.remaining} color={lt.color} indent/>)}
+              </BSBlock>
+            );
+          })}
+          {!liabs.length&&<p style={{color:T.muted,textAlign:"center",padding:"16px 0",fontSize:12}}>No liabilities</p>}
+          <div style={{background:T.red+"12",border:`1px solid ${T.red}40`,borderRadius:10,padding:"11px 16px",display:"flex",justifyContent:"space-between",marginBottom:10}}>
+            <span style={{fontWeight:700,color:T.red,fontSize:13}}>TOTAL LIABILITIES</span>
+            <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:14,fontWeight:700,color:T.red}}>{fmt(totLiab)}</span>
+          </div>
+          <BSBlock T={T} fmt={fmt} title="Equity" total={equity} color={equity>=0?T.green:T.red} icon="🏛️">
+            <BSRow T={T} fmt={fmt} label="Total Assets"      value={totCash+totAss} color={T.green}/>
+            <BSRow T={T} fmt={fmt} label="Total Liabilities" value={totLiab}        color={T.red}/>
+          </BSBlock>
+          <div style={{background:T.accent+"14",border:`1px solid ${T.accent}40`,borderRadius:10,padding:"11px 16px",display:"flex",justifyContent:"space-between"}}>
+            <span style={{fontWeight:700,color:T.accent,fontSize:13}}>LIAB + EQUITY</span>
+            <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:14,fontWeight:700,color:T.accent}}>{fmt(totLiab+equity)}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+
+  /* ═══ PANEL: P&L ═══ */
+  const mIntCost=liabs.reduce((s,l)=>s+(l.remaining*l.rate/100/12),0);
+  const PanelPnL=(
+    <div>
+      <DateBar {...dbProps}/>
+      <div style={{background:T.hg,border:`1px solid ${T.hb}`,borderRadius:16,padding:20,marginBottom:14}}>
+        <div style={{fontSize:10,color:T.muted,fontWeight:700,letterSpacing:".1em",textTransform:"uppercase",marginBottom:4}}>Profit & Loss · {CY}</div>
+        <div style={{fontSize:isD?34:26,fontWeight:700,fontFamily:"'JetBrains Mono',monospace",color:ytdN>=0?T.green:T.red,letterSpacing:"-1px"}}>
+          {ytdN>=0?"+":"-"}{fmt(ytdN)}
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10,marginTop:14}}>
+          {[["YTD Income",fmt(ytdI),T.green],["YTD Expense",fmt(ytdE),T.red],["Savings Rate",`${(ytdI>0?ytdN/ytdI*100:0).toFixed(1)}%`,T.acL]].map(([k,v,c])=>(
+            <div key={k} style={{background:T.card2,borderRadius:10,padding:10,textAlign:"center"}}>
+              <div style={{fontSize:9,color:T.sub,fontWeight:700,textTransform:"uppercase",marginBottom:4}}>{k}</div>
+              <div style={{fontSize:14,fontWeight:700,fontFamily:"'JetBrains Mono',monospace",color:c}}>{v}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:isD?"1fr 1fr":"1fr",gap:14}}>
+        <div>
+          <SecH T={T} label="Income Statement"/>
+          <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:12,overflow:"hidden",marginBottom:10}}>
+            <div style={{padding:"9px 14px",background:T.green+"12",borderBottom:`1px solid ${T.green}20`}}><span style={{fontSize:11,fontWeight:700,color:T.green}}>INCOME</span></div>
+            <div style={{padding:"0 14px"}}>
+              {INC_CATS.filter(c=>incBCYr[c.id]).map(cat=><PnLRow key={cat.id} T={T} label={`${cat.icon} ${cat.label}`} value={fmt(incBCYr[cat.id])} color={T.green} indent/>)}
+              {!Object.keys(incBCYr).length&&<p style={{color:T.muted,fontSize:11,padding:"10px 0",margin:0}}>No income recorded</p>}
+            </div>
+            <div style={{padding:"9px 14px",borderTop:`1px solid ${T.border}`,display:"flex",justifyContent:"space-between",background:T.green+"08"}}>
+              <span style={{fontSize:12,fontWeight:700,color:T.green}}>TOTAL INCOME</span>
+              <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:13,fontWeight:700,color:T.green}}>{fmt(ytdI)}</span>
+            </div>
+          </div>
+          <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:12,overflow:"hidden",marginBottom:10}}>
+            <div style={{padding:"9px 14px",background:T.red+"12",borderBottom:`1px solid ${T.red}20`}}><span style={{fontSize:11,fontWeight:700,color:T.red}}>EXPENSES</span></div>
+            <div style={{padding:"0 14px"}}>
+              {EXP_CATS.filter(c=>expBCYr[c.id]).map(cat=><PnLRow key={cat.id} T={T} label={`${cat.icon} ${cat.label}`} value={fmt(expBCYr[cat.id])} color={T.red} indent/>)}
+              {!Object.keys(expBCYr).length&&<p style={{color:T.muted,fontSize:11,padding:"10px 0",margin:0}}>No expenses recorded</p>}
+            </div>
+            <div style={{padding:"9px 14px",borderTop:`1px solid ${T.border}`,display:"flex",justifyContent:"space-between",background:T.red+"08"}}>
+              <span style={{fontSize:12,fontWeight:700,color:T.red}}>TOTAL EXPENSES</span>
+              <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:13,fontWeight:700,color:T.red}}>{fmt(ytdE)}</span>
+            </div>
+          </div>
+          <div style={{background:T.card,border:`1px solid ${ytdN>=0?T.green:T.red}40`,borderRadius:12,overflow:"hidden"}}>
+            <div style={{padding:"0 14px"}}>
+              <PnLRow T={T} label="Total Income"          value={`+${fmt(ytdI)}`}              color={T.green}/>
+              <PnLRow T={T} label="Total Expenses"        value={`-${fmt(ytdE)}`}              color={T.red}/>
+              <PnLRow T={T} label="Interest on Debts"     value={`-${fmt(mIntCost)}`}          color={T.red}/>
+              <PnLRow T={T} label="Asset Gains (Unreal.)" value={`+${fmt(Math.max(totGain,0))}`} color={T.green}/>
+            </div>
+            <div style={{padding:"11px 14px",background:ytdN>=0?T.green+"14":T.red+"14",display:"flex",justifyContent:"space-between"}}>
+              <span style={{fontSize:13,fontWeight:700,color:ytdN>=0?T.green:T.red}}>NET PROFIT / LOSS</span>
+              <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:16,fontWeight:700,color:ytdN>=0?T.green:T.red}}>{ytdN>=0?"+":"-"}{fmt(ytdN)}</span>
+            </div>
+          </div>
+        </div>
+        <div>
+          <SecH T={T} label="Monthly Breakdown"/>
+          <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:12,padding:16,marginBottom:10}}>
+            <div style={{display:"flex",alignItems:"flex-end",gap:4,height:110,marginBottom:8}}>
+              {mPnl.map((m,i)=>{
+                const iH=mxBar?(m.i/mxBar)*100:0, eH=mxBar?(m.e/mxBar)*100:0;
+                const active=rMode==="month"&&i===rMonth;
+                return(
+                  <div key={i} onClick={()=>{setRMonth(i);setRMode("month");}}
+                    style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",cursor:"pointer",opacity:active?1:0.5,transition:"opacity .15s"}}
+                    onMouseEnter={e=>e.currentTarget.style.opacity="1"}
+                    onMouseLeave={e=>e.currentTarget.style.opacity=active?"1":"0.5"}>
+                    <div style={{display:"flex",alignItems:"flex-end",gap:1.5,height:95,width:"100%"}}>
+                      <div style={{flex:1,background:T.green,borderRadius:"3px 3px 0 0",height:`${iH}%`,minHeight:m.i?2:0}}/>
+                      <div style={{flex:1,background:T.red,  borderRadius:"3px 3px 0 0",height:`${eH}%`,minHeight:m.e?2:0}}/>
+                    </div>
+                    <div style={{fontSize:8,color:active?T.accent:T.muted,marginTop:3,fontWeight:active?700:400}}>{m.m}</div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+          <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:12,overflow:"hidden"}}>
+            <div style={{display:"grid",gridTemplateColumns:"2fr 1fr 1fr 1fr",padding:"8px 14px",background:T.card2,borderBottom:`1px solid ${T.border}`}}>
+              {["Month","Income","Expense","Net"].map(h=><div key={h} style={{fontSize:10,fontWeight:700,color:T.muted,textTransform:"uppercase",letterSpacing:".06em"}}>{h}</div>)}
+            </div>
+            <div style={{maxHeight:250,overflowY:"auto"}}>
+              {mPnl.map((m,i)=>{
+                const active=rMode==="month"&&i===rMonth;
+                return(
+                  <div key={i} onClick={()=>{setRMonth(i);setRMode("month");}}
+                    style={{display:"grid",gridTemplateColumns:"2fr 1fr 1fr 1fr",padding:"8px 14px",background:active?T.accent+"10":"transparent",borderBottom:`1px solid ${T.border}`,cursor:"pointer"}}>
+                    <span style={{fontSize:12,fontWeight:active?700:400,color:active?T.accent:T.dim}}>{MONTHS[i]}</span>
+                    <span style={{fontSize:11,fontFamily:"'JetBrains Mono',monospace",color:m.i?T.green:T.muted}}>{m.i?fmt(m.i):"—"}</span>
+                    <span style={{fontSize:11,fontFamily:"'JetBrains Mono',monospace",color:m.e?T.red:T.muted}}>{m.e?fmt(m.e):"—"}</span>
+                    <span style={{fontSize:11,fontFamily:"'JetBrains Mono',monospace",fontWeight:700,color:m.n>0?T.green:m.n<0?T.red:T.muted}}>{m.n?`${m.n>0?"+":"-"}${fmt(m.n)}`:"—"}</span>
+                  </div>
+                );
+              })}
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"2fr 1fr 1fr 1fr",padding:"8px 14px",background:T.card2,borderTop:`1px solid ${T.border}`}}>
+              <span style={{fontSize:11,fontWeight:700,color:T.sub}}>YTD</span>
+              <span style={{fontSize:11,fontFamily:"'JetBrains Mono',monospace",fontWeight:700,color:T.green}}>{fmt(ytdI)}</span>
+              <span style={{fontSize:11,fontFamily:"'JetBrains Mono',monospace",fontWeight:700,color:T.red}}>{fmt(ytdE)}</span>
+              <span style={{fontSize:11,fontFamily:"'JetBrains Mono',monospace",fontWeight:700,color:ytdN>=0?T.green:T.red}}>{ytdN>=0?"+":"-"}{fmt(ytdN)}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+
+  const PANELS={dash:PanelDash,ledger:PanelLedger,assets:PanelAssets,debts:PanelDebts,budget:PanelBudget,bs:PanelBS,pnl:PanelPnL};
+
+  /* ═══ RENDER ═══ */
+  return(
+    <div style={{fontFamily:"'Inter',system-ui,sans-serif",background:T.bg,minHeight:"100vh",color:T.text,display:"flex",flexDirection:isD?"row":"column",transition:"background .3s,color .3s"}}>
+      <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet"/>
+      <style>{`
+        *{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:${T.sc} transparent;}
+        *::-webkit-scrollbar{width:5px;height:5px;}
+        *::-webkit-scrollbar-thumb{background:${T.sc};border-radius:99px;}
+        input[type=number]{-moz-appearance:textfield;}
+        input[type=number]::-webkit-inner-spin-button,
+        input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;}
+        input::placeholder{color:${T.muted};}
+        button{font-family:inherit;}
+        @keyframes toastIn{from{opacity:0;transform:translateY(20px)}to{opacity:1;transform:translateY(0)}}
+        @keyframes toastOut{from{opacity:1;transform:translateY(0)}to{opacity:0;transform:translateY(10px)}}
+      `}</style>
+
+      {/* ── AUTO BACKUP TOAST ── */}
+      {autoToast&&(
+        <div style={{
+          position:'fixed',bottom:24,left:'50%',transform:'translateX(-50%)',
+          zIndex:9999,display:'flex',alignItems:'center',gap:10,
+          background:T.green,color:'#fff',
+          borderRadius:14,padding:'11px 20px',
+          boxShadow:`0 8px 28px rgba(0,0,0,.35)`,
+          fontSize:13,fontWeight:600,
+          whiteSpace:'nowrap',
+          animation:'toastIn .3s ease',
+          pointerEvents:'none',
+        }}>
+          <span style={{fontSize:16}}>✅</span>
+          {autoToast.msg}
+        </div>
+      )}
+
+      {/* ── SIDEBAR (desktop) ── */}
+      {isD&&(
+        <aside style={{width:230,background:T.sidebar,borderRight:`1px solid ${T.border}`,display:"flex",flexDirection:"column",position:"sticky",top:0,height:"100vh",flexShrink:0,boxShadow:`2px 0 12px ${T.sh}`,transition:"background .3s"}}>
+          <div style={{padding:"20px 18px 16px",borderBottom:`1px solid ${T.border}`}}>
+            <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:14}}>
+              <div style={{width:34,height:34,background:`linear-gradient(135deg,${T.accent},${T.purple})`,borderRadius:9,display:"flex",alignItems:"center",justifyContent:"center",fontSize:17,color:"#fff"}}>₿</div>
+              <div>
+                <div style={{fontWeight:700,fontSize:15,color:T.text}}>Finance by Self</div>
+                <div style={{fontSize:9,color:T.muted,textTransform:"uppercase",letterSpacing:".05em"}}>Personal Finance</div>
+              </div>
+            </div>
+            <div style={{background:T.card2,border:`1px solid ${T.border}`,borderRadius:9,padding:"8px 12px"}}>
+              <div style={{fontFamily:"'JetBrains Mono',monospace",fontSize:17,fontWeight:600,color:T.accent,letterSpacing:"0.04em"}}>{clock}</div>
+              <div style={{fontSize:10,color:T.muted,marginTop:2}}>{dstr}</div>
+            </div>
+          </div>
+          <nav style={{flex:1,padding:"10px",overflowY:"auto"}}>
+            {NAV_ITEMS.map(n=>(
+              <button key={n.id} onClick={()=>navTo(n.id)}
+                style={{width:"100%",display:"flex",alignItems:"center",gap:10,padding:"9px 11px",borderRadius:9,
+                  background:tab===n.id?T.accent+"18":"transparent",border:`1px solid ${tab===n.id?T.accent+"50":"transparent"}`,
+                  color:tab===n.id?T.accent:T.sub,fontSize:13,fontWeight:tab===n.id?600:400,cursor:"pointer",
+                  marginBottom:2,textAlign:"left",transition:"all .15s"}}>
+                <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:14,width:18,textAlign:"center",opacity:.8}}>{n.icon}</span>
+                {n.label}
+              </button>
+            ))}
+          </nav>
+          <div style={{padding:"12px 10px",borderTop:`1px solid ${T.border}`,display:"flex",flexDirection:"column",gap:8}}>
+            {/* User info */}
+            {user && (
+              <div style={{background:T.card2,border:`1px solid ${T.border}`,borderRadius:9,padding:"9px 12px",display:"flex",alignItems:"center",gap:9}}>
+                <div style={{width:32,height:32,borderRadius:"50%",overflow:"hidden",border:`2px solid ${T.accent}`,flexShrink:0}}>
+                  {user.picture
+                    ? <img src={user.picture} style={{width:"100%",height:"100%",objectFit:"cover"}} alt=""/>
+                    : <div style={{width:"100%",height:"100%",background:`linear-gradient(135deg,${T.accent},${T.purple})`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:13,color:"#fff",fontWeight:700}}>
+                        {(user.name||user.email).charAt(0).toUpperCase()}
+                      </div>}
+                </div>
+                <div style={{flex:1,minWidth:0}}>
+                  <div style={{fontSize:11,fontWeight:600,color:T.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{user.name||"User"}</div>
+                  <div style={{fontSize:9,color:T.muted,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",display:"flex",alignItems:"center",gap:3}}>
+                    <svg width="8" height="8" viewBox="0 0 48 48" style={{flexShrink:0}}><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.18 1.48-4.93 2.31-8.16 2.31-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>
+                    {user.email}
+                  </div>
+                </div>
+                <button onClick={onLogout} title="Sign out" style={{background:"none",border:"none",color:T.muted,cursor:"pointer",fontSize:13,padding:2,flexShrink:0}}>⏏️</button>
+              </div>
+            )}
+            <ThemeToggle isDark={dark} onToggle={()=>setDark(d=>!d)} T={T}/>
+            <button onClick={()=>setShowCur(true)}
+              style={{display:"flex",alignItems:"center",gap:8,padding:"8px 11px",borderRadius:8,background:T.card2,border:`1px solid ${T.border}`,color:T.dim,fontSize:12,fontWeight:500,cursor:"pointer",textAlign:"left"}}>
+              <span style={{fontSize:16}}>{cur.flag}</span>
+              <span style={{flex:1}}>{cur.code} — {cur.name}</span>
+              <span style={{fontSize:10,color:T.muted}}>▼</span>
+            </button>
+            <button onClick={()=>setShowTx(true)}
+              style={{background:`linear-gradient(135deg,${T.accent},${T.purple})`,border:"none",color:"#fff",borderRadius:9,padding:"9px 0",fontSize:13,fontWeight:600,cursor:"pointer"}}>
+              + Add Transaction
+            </button>
+            <button onClick={()=>setShowBackup(true)}
+              style={{display:"flex",alignItems:"center",gap:8,padding:"8px 11px",borderRadius:8,background:T.card2,border:`1px solid ${T.border}`,color:T.dim,fontSize:12,fontWeight:500,cursor:"pointer",width:"100%"}}>
+              <span style={{fontSize:16}}>💾</span> Storage & Backup
+            </button>
+            <button onClick={()=>setShowAbout(true)}
+              style={{background:"none",border:"none",color:T.muted,fontSize:10,cursor:"pointer",padding:"4px 0",letterSpacing:".02em",lineHeight:1.6,textAlign:"center",width:"100%"}}>
+              Finance by Self · v1.0.0<br/>© 2026 All Rights Reserved
+            </button>
+          </div>
+        </aside>
+      )}
+
+      {/* ── MAIN AREA ── */}
+      <div style={{flex:1,display:"flex",flexDirection:"column",minWidth:0,overflow:"hidden"}}>
+        {/* Mobile/Tablet top bar */}
+        {!isD&&(
+          <div style={{background:T.sidebar,padding:"12px 14px 0",borderBottom:`1px solid ${T.border}`,position:"sticky",top:0,zIndex:10,boxShadow:`0 2px 8px ${T.sh}`,transition:"background .3s"}}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
+              <div style={{display:"flex",alignItems:"center",gap:8}}>
+                <div style={{width:28,height:28,background:`linear-gradient(135deg,${T.accent},${T.purple})`,borderRadius:7,display:"flex",alignItems:"center",justifyContent:"center",fontSize:13,color:"#fff"}}>₿</div>
+                <div>
+                  <div style={{fontWeight:700,fontSize:13,color:T.text}}>Finance by Self</div>
+                  <div style={{fontFamily:"'JetBrains Mono',monospace",fontSize:10,color:T.accent}}>{clock}</div>
+                </div>
+              </div>
+              <div style={{display:"flex",gap:6,alignItems:"center"}}>
+                <button onClick={()=>setDark(d=>!d)} style={{background:T.card2,border:`1px solid ${T.border}`,color:T.text,borderRadius:7,padding:"5px 9px",fontSize:14,cursor:"pointer"}}>{dark?"🌙":"☀️"}</button>
+                <button onClick={()=>setShowBackup(true)} style={{background:T.card2,border:`1px solid ${T.border}`,color:T.dim,borderRadius:7,padding:"5px 9px",fontSize:12,cursor:"pointer"}}>💾</button>
+                <button onClick={()=>setShowAbout(true)} style={{background:T.card2,border:`1px solid ${T.border}`,color:T.muted,borderRadius:7,padding:"5px 9px",fontSize:13,cursor:"pointer"}}>ℹ️</button>
+                <button onClick={()=>setShowCur(true)} style={{background:T.card2,border:`1px solid ${T.border}`,color:T.dim,borderRadius:7,padding:"5px 9px",fontSize:11,fontWeight:500,cursor:"pointer"}}>{cur.flag} {cur.code}</button>
+                <button onClick={()=>setShowTx(true)} style={{background:`linear-gradient(135deg,${T.accent},${T.purple})`,border:"none",color:"#fff",borderRadius:7,padding:"5px 12px",fontSize:12,fontWeight:600,cursor:"pointer"}}>+ Add</button>
+              </div>
+            </div>
+            <div style={{display:"flex",overflowX:"auto",scrollbarWidth:"none"}}>
+              {NAV_ITEMS.map(n=>(
+                <button key={n.id} onClick={()=>navTo(n.id)}
+                  style={{flex:"0 0 auto",background:"none",border:"none",color:tab===n.id?T.accent:T.muted,padding:"7px 13px 9px",fontSize:isT?11:10,fontWeight:tab===n.id?600:400,cursor:"pointer",borderBottom:`2px solid ${tab===n.id?T.accent:"transparent"}`,whiteSpace:"nowrap"}}>
+                  {n.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Desktop top bar */}
+        {isD&&(
+          <div style={{background:T.sidebar,padding:"14px 26px",borderBottom:`1px solid ${T.border}`,display:"flex",justifyContent:"space-between",alignItems:"center",position:"sticky",top:0,zIndex:10,boxShadow:`0 1px 4px ${T.sh}`,transition:"background .3s"}}>
+            <div>
+              <div style={{fontSize:18,fontWeight:700,color:T.text}}>{NAV_ITEMS.find(n=>n.id===tab)?.label||"Dashboard"}</div>
+              <div style={{fontSize:11,color:T.muted,marginTop:1}}>{dstr}</div>
+            </div>
+            <div style={{display:"flex",alignItems:"center",gap:10}}>
+              <button onClick={()=>setShowAbout(true)} style={{background:T.card2,border:`1px solid ${T.border}`,color:T.muted,borderRadius:8,padding:"7px 12px",fontSize:13,cursor:"pointer"}}>ℹ️</button>
+              <button onClick={()=>setShowRpt(true)} style={{background:T.card2,border:`1px solid ${T.border}`,color:T.dim,borderRadius:8,padding:"7px 14px",fontSize:12,fontWeight:500,cursor:"pointer"}}>↓ Report</button>
+              <div style={{background:T.card2,border:`1px solid ${T.border}`,borderRadius:8,padding:"7px 14px"}}>
+                <span style={{fontFamily:"'JetBrains Mono',monospace",fontSize:15,fontWeight:600,color:T.accent}}>{clock}</span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Content */}
+        <div style={{flex:1,overflowY:"auto",padding:isD?"24px 26px 40px":isT?"16px 16px 80px":"12px 12px 80px"}}>
+          {!ready
+            ? <div style={{display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",height:200,gap:12}}><div style={{fontSize:24,opacity:.4}}>⏳</div><div style={{fontSize:13,color:T.muted}}>Loading…</div></div>
+            : PANELS[tab]
+          }
+        </div>
+      </div>
+
+      {/* ══════════ MODALS ══════════ */}
+      <Modal show={showTx} onClose={()=>setShowTx(false)} title="New Transaction" T={T}>
+        <div style={{display:"flex",background:T.card2,borderRadius:8,padding:3,marginBottom:14,gap:3}}>
+          {["expense","income"].map(t=>(
+            <button key={t} onClick={()=>setTxF(f=>({...f,type:t,category:t==="expense"?"food":"salary"}))}
+              style={{flex:1,background:txF.type===t?(t==="expense"?T.red:T.green):"transparent",border:"none",color:txF.type===t?"#fff":T.sub,borderRadius:6,padding:"9px 0",fontSize:13,fontWeight:600,cursor:"pointer"}}>
+              {t==="expense"?"▼  Expense":"▲  Income"}
+            </button>
+          ))}
+        </div>
+        <Field T={T} label={`Amount (${cur.sym})`}>
+          <TxtIn dark={dark} value={txF.amount} onChange={e=>setTxF(f=>({...f,amount:e.target.value}))} type="number" placeholder="0.00" mono large/>
+        </Field>
+        <Field T={T} label="Note">
+          <TxtIn dark={dark} value={txF.note} onChange={e=>setTxF(f=>({...f,note:e.target.value}))} placeholder="What was this for?"/>
+        </Field>
+        <Field T={T} label="Date">
+          <TxtIn dark={dark} value={txF.date} onChange={e=>setTxF(f=>({...f,date:e.target.value}))} type="date"/>
+        </Field>
+        <div style={{marginBottom:12}}>
+          <div style={{fontSize:10,color:T.muted,fontWeight:700,textTransform:"uppercase",letterSpacing:".07em",marginBottom:7}}>Category</div>
+          <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+            {(txF.type==="expense"?EXP_CATS:INC_CATS).map(cat=>(
+              <Chip key={cat.id} active={txF.category===cat.id} color={cat.color} onClick={()=>setTxF(f=>({...f,category:cat.id}))}>{cat.icon} {cat.label}</Chip>
+            ))}
+          </div>
+        </div>
+        <div style={{marginBottom:16}}>
+          <div style={{fontSize:10,color:T.muted,fontWeight:700,textTransform:"uppercase",letterSpacing:".07em",marginBottom:7}}>Account</div>
+          <div style={{display:"flex",gap:6}}>
+            {ACCOUNTS.map(acc=>(
+              <Chip key={acc.id} active={txF.account===acc.id} color={acc.color} onClick={()=>setTxF(f=>({...f,account:acc.id}))}>{acc.icon} {acc.label}</Chip>
+            ))}
+          </div>
+        </div>
+        <PBtn T={T} onClick={addTx}>Save Transaction</PBtn>
+      </Modal>
+
+      <Modal show={!!assMod} onClose={()=>setAssMod(null)} title={assMod==="add"?"Add Asset":"Edit Asset"} width={500} T={T}>
+        <div style={{marginBottom:12}}>
+          <div style={{fontSize:10,color:T.muted,fontWeight:700,textTransform:"uppercase",letterSpacing:".07em",marginBottom:7}}>Asset Type</div>
+          <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+            {ASSET_TYPES.map(at=><Chip key={at.id} active={assF.type===at.id} color={at.color} onClick={()=>af("type",at.id)}>{at.icon} {at.label}</Chip>)}
+          </div>
+        </div>
+        <Field T={T} label="Asset Name"><TxtIn dark={dark} value={assF.name} onChange={e=>af("name",e.target.value)} placeholder="Asset name"/></Field>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+          <Field T={T} label={`Current Value (${cur.sym})`}><TxtIn dark={dark} value={assF.value} onChange={e=>af("value",e.target.value)} type="number" placeholder="0.00" mono/></Field>
+          <Field T={T} label={`Purchase Price (${cur.sym})`}><TxtIn dark={dark} value={assF.cost} onChange={e=>af("cost",e.target.value)} type="number" placeholder="0.00" mono/></Field>
+        </div>
+        {["fd","sav"].includes(assF.type)&&(
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+            <Field T={T} label="Interest Rate %"><TxtIn dark={dark} value={assF.rate} onChange={e=>af("rate",e.target.value)} type="number" placeholder="0.0" mono/></Field>
+            <Field T={T} label="Bank"><TxtIn dark={dark} value={assF.bank} onChange={e=>af("bank",e.target.value)} placeholder="Bank name"/></Field>
+          </div>
+        )}
+        {assF.type==="fd"   &&<Field T={T} label="Maturity Date"><TxtIn dark={dark} value={assF.mDate} onChange={e=>af("mDate",e.target.value)} type="date"/></Field>}
+        {assF.type==="prop" &&<Field T={T} label="Location"><TxtIn dark={dark} value={assF.loc} onChange={e=>af("loc",e.target.value)} placeholder="e.g. Colombo 3"/></Field>}
+        {assF.type==="car"  &&<Field T={T} label="Year / Model"><TxtIn dark={dark} value={assF.yr} onChange={e=>af("yr",e.target.value)} placeholder="e.g. 2021 Toyota"/></Field>}
+        {assF.type==="stock"&&<Field T={T} label="Broker"><TxtIn dark={dark} value={assF.broker} onChange={e=>af("broker",e.target.value)} placeholder="e.g. First Capital"/></Field>}
+        {assF.type==="crypto"&&<Field T={T} label="Wallet"><TxtIn dark={dark} value={assF.wallet} onChange={e=>af("wallet",e.target.value)} placeholder="e.g. Binance"/></Field>}
+        {assF.type==="gold" &&<Field T={T} label="Purity / Details"><TxtIn dark={dark} value={assF.purity} onChange={e=>af("purity",e.target.value)} placeholder="e.g. 22K 50g"/></Field>}
+        <Field T={T} label="Start Date"><TxtIn dark={dark} value={assF.start} onChange={e=>af("start",e.target.value)} type="date"/></Field>
+        <Field T={T} label="Notes"><TxtIn dark={dark} value={assF.notes} onChange={e=>af("notes",e.target.value)} placeholder="Optional notes"/></Field>
+        <PBtn T={T} onClick={saveAss} color={getAT(assF.type).color}>{assMod==="add"?"Add Asset":"Save Changes"}</PBtn>
+      </Modal>
+
+      <Modal show={!!liabMod} onClose={()=>setLiabMod(null)} title={liabMod==="add"?"Add Liability":"Edit Liability"} width={500} T={T}>
+        <div style={{marginBottom:12}}>
+          <div style={{fontSize:10,color:T.muted,fontWeight:700,textTransform:"uppercase",letterSpacing:".07em",marginBottom:7}}>Liability Type</div>
+          <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+            {LIAB_TYPES.map(lt=><Chip key={lt.id} active={liabF.type===lt.id} color={lt.color} onClick={()=>lf("type",lt.id)}>{lt.icon} {lt.label}</Chip>)}
+          </div>
+        </div>
+        <Field T={T} label="Name / Lender"><TxtIn dark={dark} value={liabF.name} onChange={e=>lf("name",e.target.value)} placeholder="e.g. BOC Home Loan"/></Field>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+          <Field T={T} label={`Total Amount (${cur.sym})`}><TxtIn dark={dark} value={liabF.total} onChange={e=>lf("total",e.target.value)} type="number" placeholder="0.00" mono/></Field>
+          <Field T={T} label={`Remaining (${cur.sym})`}><TxtIn dark={dark} value={liabF.remaining} onChange={e=>lf("remaining",e.target.value)} type="number" placeholder="0.00" mono/></Field>
+          <Field T={T} label={`Monthly Payment (${cur.sym})`}><TxtIn dark={dark} value={liabF.monthly} onChange={e=>lf("monthly",e.target.value)} type="number" placeholder="0.00" mono/></Field>
+          <Field T={T} label="Interest Rate %"><TxtIn dark={dark} value={liabF.rate} onChange={e=>lf("rate",e.target.value)} type="number" placeholder="0.0" mono/></Field>
+        </div>
+        <Field T={T} label="Start Date"><TxtIn dark={dark} value={liabF.start} onChange={e=>lf("start",e.target.value)} type="date"/></Field>
+        <Field T={T} label="Notes"><TxtIn dark={dark} value={liabF.notes} onChange={e=>lf("notes",e.target.value)} placeholder="Optional notes"/></Field>
+        <PBtn T={T} onClick={saveLiab} color={T.red}>{liabMod==="add"?"Add Liability":"Save Changes"}</PBtn>
+      </Modal>
+
+      <Modal show={!!editBdg} onClose={()=>setEditBdg(null)} title={`Budget — ${EXP_CATS.find(c=>c.id===editBdg)?.label||""}`} width={340} T={T}>
+        <Field T={T} label={`Monthly Budget (${cur.sym})`}>
+          <input ref={bdgRef} type="number" defaultValue={bdg[editBdg]||""} placeholder="0.00"
+            style={{background:"transparent",border:"none",outline:"none",color:T.text,fontSize:26,fontFamily:"'JetBrains Mono',monospace",fontWeight:700,width:"100%"}}/>
+        </Field>
+        <div style={{display:"flex",gap:10,marginTop:4}}>
+          <button onClick={()=>setEditBdg(null)} style={{flex:1,background:T.card2,border:`1px solid ${T.border}`,color:T.sub,borderRadius:10,padding:11,fontSize:13,fontWeight:600,cursor:"pointer"}}>Cancel</button>
+          <button onClick={()=>{setBdg(b=>({...b,[editBdg]:+(bdgRef.current?.value)||0}));setEditBdg(null);}} style={{flex:1,background:T.accent,border:"none",color:"#fff",borderRadius:10,padding:11,fontSize:13,fontWeight:600,cursor:"pointer"}}>Save</button>
+        </div>
+      </Modal>
+
+      <Modal show={showCur} onClose={()=>setShowCur(false)} title="Select Currency" width={440} T={T}>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+          {CURRENCIES.map(c=>(
+            <button key={c.code} onClick={()=>{setCur(c);setShowCur(false);}}
+              style={{display:"flex",alignItems:"center",gap:10,padding:"10px 13px",background:cur.code===c.code?T.accent+"18":T.card2,border:`1px solid ${cur.code===c.code?T.accent:T.border}`,borderRadius:10,color:T.text,cursor:"pointer",textAlign:"left",fontFamily:"inherit"}}>
+              <span style={{fontSize:20}}>{c.flag}</span>
+              <div>
+                <div style={{fontSize:12,fontWeight:600,color:cur.code===c.code?T.accent:T.text}}>{c.code} ({c.sym})</div>
+                <div style={{fontSize:10,color:T.muted}}>{c.name}</div>
+              </div>
+            </button>
+          ))}
+        </div>
+      </Modal>
+
+      <Modal show={showRpt} onClose={()=>setShowRpt(false)} title="Generate Report" width={400} T={T}>
+        <p style={{fontSize:12,color:T.dim,lineHeight:1.6,margin:"0 0 16px"}}>Full financial report: P&L, Balance Sheet, expense breakdown, and transaction log.</p>
+        <Field T={T} label="From Date"><TxtIn dark={dark} value={rptFrom} onChange={e=>setRptFrom(e.target.value)} type="date"/></Field>
+        <Field T={T} label="To Date"><TxtIn dark={dark} value={rptTo} onChange={e=>setRptTo(e.target.value)} type="date"/></Field>
+        <div style={{background:T.card2,border:`1px solid ${T.border}`,borderRadius:9,padding:"9px 13px",marginBottom:12,fontSize:11,color:T.muted}}>{cur.flag} {cur.code} — {cur.name}</div>
+        <PBtn T={T} onClick={()=>{setRptTxt(buildReport({txns,assets,liabs,budgets:bdg,from:rptFrom,to:rptTo,cur}));setShowRpt(false);setShowRptV(true);}}>
+          Generate Report
+        </PBtn>
+      </Modal>
+
+      <Modal show={showRptV} onClose={()=>setShowRptV(false)} title="Financial Report" width={700} T={T}>
+        <div style={{display:"flex",gap:8,marginBottom:12}}>
+          <button onClick={()=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([rptTxt],{type:"text/plain"}));a.download=`moneyflow-${rptFrom}-${rptTo}.txt`;a.click();}} style={{background:T.green+"18",border:`1px solid ${T.green}40`,color:T.green,borderRadius:8,padding:"6px 16px",fontSize:12,fontWeight:600,cursor:"pointer"}}>↓ Download</button>
+          <button onClick={()=>navigator.clipboard?.writeText(rptTxt)} style={{background:T.card2,border:`1px solid ${T.border}`,color:T.sub,borderRadius:8,padding:"6px 16px",fontSize:12,fontWeight:600,cursor:"pointer"}}>Copy</button>
+        </div>
+        <pre style={{background:T.card2,border:`1px solid ${T.border}`,borderRadius:10,padding:14,fontSize:10.5,color:T.dim,fontFamily:"'JetBrains Mono',monospace",overflowX:"auto",whiteSpace:"pre",lineHeight:1.7,maxHeight:420,overflowY:"auto",margin:0}}>
+          {rptTxt}
+        </pre>
+      </Modal>
+
+      <Modal show={!!delConf} onClose={()=>setDelConf(null)} title="Confirm Delete" width={320} T={T}>
+        <div style={{textAlign:"center",padding:"4px 0 16px"}}>
+          <div style={{fontSize:36,marginBottom:10}}>🗑️</div>
+          <p style={{fontSize:13,color:T.dim,lineHeight:1.6,margin:0}}>Delete this {delConf?.t==="ass"?"asset":"liability"}? This cannot be undone.</p>
+        </div>
+        <div style={{display:"flex",gap:10}}>
+          <button onClick={()=>setDelConf(null)} style={{flex:1,background:T.card2,border:`1px solid ${T.border}`,color:T.sub,borderRadius:10,padding:11,fontSize:13,fontWeight:600,cursor:"pointer"}}>Cancel</button>
+          <button onClick={doDelete} style={{flex:1,background:T.red,border:"none",color:"#fff",borderRadius:10,padding:11,fontSize:13,fontWeight:700,cursor:"pointer"}}>Delete</button>
+        </div>
+      </Modal>
+
+      <Modal show={showBackup} onClose={()=>{setShowBackup(false);}} title="💾 Storage & Backup" width={520} T={T}>
+        <div style={{display:"flex",flexDirection:"column",gap:0}}>
+          {/* Status bars */}
+          {backup.status==="working"&&<div style={{background:T.amber+"18",border:`1px solid ${T.amber}40`,borderRadius:10,padding:"10px 14px",fontSize:12,color:T.amber,marginBottom:12,display:"flex",alignItems:"center",gap:8}}>⏳ {backup.msg}</div>}
+          {backup.status==="done"   &&<div style={{background:T.green+"18",border:`1px solid ${T.green}40`,borderRadius:10,padding:"10px 14px",fontSize:12,color:T.green,marginBottom:12,display:"flex",alignItems:"center",gap:8}}>✅ {backup.msg}</div>}
+          {backup.status==="error"  &&<div style={{background:T.red+"18",  border:`1px solid ${T.red}40`,  borderRadius:10,padding:"10px 14px",fontSize:12,color:T.red,  marginBottom:12,display:"flex",alignItems:"center",gap:8}}>⚠️ {backup.msg}</div>}
+          {drive.driveMsg&&drive.driveStatus==="done"  &&<div style={{background:T.green+"18",border:`1px solid ${T.green}40`,borderRadius:10,padding:"10px 14px",fontSize:12,color:T.green,marginBottom:12,display:"flex",alignItems:"center",gap:8}}>✅ {drive.driveMsg}</div>}
+          {drive.driveMsg&&drive.driveStatus==="error" &&<div style={{background:T.red+"18",  border:`1px solid ${T.red}40`,  borderRadius:10,padding:"10px 14px",fontSize:12,color:T.red,  marginBottom:12,display:"flex",alignItems:"center",gap:8}}>⚠️ {drive.driveMsg}</div>}
+          {drive.driveMsg&&drive.driveStatus==="connecting"&&<div style={{background:T.amber+"18",border:`1px solid ${T.amber}40`,borderRadius:10,padding:"10px 14px",fontSize:12,color:T.amber,marginBottom:12,display:"flex",alignItems:"center",gap:8}}>⏳ {drive.driveMsg}</div>}
+
+          {/* 1. Local Storage */}
+          <div style={{marginBottom:14}}>
+            <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
+              <div style={{width:28,height:28,background:T.accent+"20",borderRadius:8,display:"flex",alignItems:"center",justifyContent:"center",fontSize:14}}>📱</div>
+              <div>
+                <div style={{fontSize:13,fontWeight:700,color:T.text}}>Local Storage <span style={{background:T.green+"20",color:T.green,fontSize:9,fontWeight:700,padding:"2px 7px",borderRadius:20,marginLeft:4}}>ACTIVE</span></div>
+                <div style={{fontSize:10,color:T.muted}}>Always on — instant, works offline</div>
+              </div>
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:6}}>
+              {[["📝",txns.length,"Transactions"],["💎",assets.length,"Assets"],["⚖️",liabs.length,"Liabilities"],["📊",Object.keys(bdg).length,"Budgets"]].map(([icon,n,label])=>(
+                <div key={label} style={{background:T.accent+"0d",border:`1px solid ${T.accent}20`,borderRadius:10,padding:"9px 5px",textAlign:"center"}}>
+                  <div style={{fontSize:18,marginBottom:3}}>{icon}</div>
+                  <div style={{fontWeight:800,fontSize:16,color:T.accent,fontFamily:"'JetBrains Mono',monospace"}}>{n}</div>
+                  <div style={{color:T.muted,fontSize:9,marginTop:1}}>{label}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* 2. Google Drive */}
+          <div style={{borderTop:`1px solid ${T.border}`,paddingTop:14,marginBottom:14}}>
+            <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
+              <div style={{width:28,height:28,background:"#4285F418",borderRadius:8,display:"flex",alignItems:"center",justifyContent:"center",fontSize:16}}>
+                <svg width="16" height="16" viewBox="0 0 87.3 78" xmlns="http://www.w3.org/2000/svg"><path d="m6.6 66.85 3.85 6.65c.8 1.4 1.95 2.5 3.3 3.3l13.75-23.8h-27.5c0 1.55.4 3.1 1.2 4.5z" fill="#0066da"/><path d="m43.65 25-13.75-23.8c-1.35.8-2.5 1.9-3.3 3.3l-25.4 44a9.06 9.06 0 0 0 -1.2 4.5h27.5z" fill="#00ac47"/><path d="m73.55 76.8c1.35-.8 2.5-1.9 3.3-3.3l1.6-2.75 7.65-13.25c.8-1.4 1.2-2.95 1.2-4.5h-27.502l5.852 11.5z" fill="#ea4335"/><path d="m43.65 25 13.75-23.8c-1.35-.8-2.9-1.2-4.5-1.2h-18.5c-1.6 0-3.15.45-4.5 1.2z" fill="#00832d"/><path d="m59.8 53h-32.3l-13.75 23.8c1.35.8 2.9 1.2 4.5 1.2h50.8c1.6 0 3.15-.45 4.5-1.2z" fill="#2684fc"/><path d="m73.4 26.5-12.7-22c-.8-1.4-1.95-2.5-3.3-3.3l-13.75 23.8 16.15 28h27.45c0-1.55-.4-3.1-1.2-4.5z" fill="#ffba00"/></svg>
+              </div>
+              <div style={{flex:1}}>
+                <div style={{fontSize:13,fontWeight:700,color:T.text}}>
+                  Google Drive
+                  {drive.isConnected&&<span style={{background:T.green+"20",color:T.green,fontSize:9,fontWeight:700,padding:"2px 7px",borderRadius:20,marginLeft:6}}>CONNECTED</span>}
+                  {!drive.isConnected&&<span style={{background:T.amber+"20",color:T.amber,fontSize:9,fontWeight:700,padding:"2px 7px",borderRadius:20,marginLeft:6}}>NOT CONNECTED</span>}
+                </div>
+                <div style={{fontSize:10,color:T.muted}}>
+                  {drive.lastSynced ? `Last synced: ${drive.lastSynced}` : 'Cloud backup — access from any device'}
+                </div>
+              </div>
+              {drive.isConnected&&(
+                <button onClick={drive.driveDisconnect} style={{background:T.red+"15",border:`1px solid ${T.red}35`,color:T.red,borderRadius:7,padding:"5px 10px",fontSize:11,fontWeight:600,cursor:"pointer",flexShrink:0}}>Disconnect</button>
+              )}
+            </div>
+
+            {!drive.isConnected ? (
+              <DriveSetup drive={drive} T={T} />
+            ) : (
+              <div>
+                {/* Signed-in account pill */}
+                {drive.driveUser && (
+                  <div style={{display:"flex",alignItems:"center",gap:8,background:T.green+"12",border:`1px solid ${T.green}25`,borderRadius:9,padding:"8px 12px",marginBottom:10}}>
+                    {drive.driveUser.picture
+                      ? <img src={drive.driveUser.picture} style={{width:24,height:24,borderRadius:"50%"}} alt=""/>
+                      : <div style={{width:24,height:24,borderRadius:"50%",background:T.green+"40",display:"flex",alignItems:"center",justifyContent:"center",fontSize:12}}>✓</div>}
+                    <div style={{flex:1,minWidth:0}}>
+                      <div style={{fontSize:11,fontWeight:600,color:T.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{drive.driveUser.name||"Google User"}</div>
+                      <div style={{fontSize:10,color:T.muted,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{drive.driveUser.email}</div>
+                    </div>
+                    <span style={{fontSize:10,color:T.green,fontWeight:700,background:T.green+"20",padding:"2px 8px",borderRadius:20,flexShrink:0}}>YOUR DRIVE</span>
+                  </div>
+                )}
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+                  <button onClick={async()=>{
+                    const payload = _serialise({txns,assets,liabs,bdg,curCode:cur.code,dark});
+                    await drive.driveSave(payload);
+                  }} disabled={drive.driveLoading}
+                    style={{display:"flex",alignItems:"center",justifyContent:"center",gap:7,padding:"12px",background:"#4285F420",border:"1px solid #4285F445",borderRadius:10,color:"#4285F4",fontSize:13,fontWeight:600,cursor:"pointer",fontFamily:"inherit",opacity:drive.driveLoading?.6:1}}>
+                    {drive.driveLoading?"⏳":"☁️"} Save to Drive
+                  </button>
+                  <button onClick={async()=>{
+                    const data=await drive.driveLoad();
+                    if(!data)return;
+                    const d=data.data||data;
+                    if(d.txns)   setTxns(d.txns);
+                    if(d.assets) setAssets(d.assets);
+                    if(d.liabs)  setLiabs(d.liabs);
+                    if(d.bdg)    setBdg(d.bdg);
+                    if(d.curCode)setCur(getCur(d.curCode));
+                    if(d.dark!==undefined)setDark(d.dark);
+                  }} disabled={drive.driveLoading}
+                    style={{display:"flex",alignItems:"center",justifyContent:"center",gap:7,padding:"12px",background:"#34A85320",border:"1px solid #34A85345",borderRadius:10,color:"#34A853",fontSize:13,fontWeight:600,cursor:"pointer",fontFamily:"inherit",opacity:drive.driveLoading?.6:1}}>
+                    {drive.driveLoading?"⏳":"⬇️"} Load from Drive
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 3. Exports */}
+          <div style={{borderTop:`1px solid ${T.border}`,paddingTop:14,marginBottom:14}}>
+            <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
+              <div style={{width:28,height:28,background:T.teal+"18",borderRadius:8,display:"flex",alignItems:"center",justifyContent:"center",fontSize:14}}>📤</div>
+              <div>
+                <div style={{fontSize:13,fontWeight:700,color:T.text}}>Export & Email</div>
+                <div style={{fontSize:10,color:T.muted}}>Excel, CSV, or email a backup</div>
+              </div>
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:8}}>
+              <button onClick={backup.exportExcel} style={{display:"flex",alignItems:"center",justifyContent:"center",gap:7,padding:"10px",background:"#21734620",border:"1px solid #21734650",borderRadius:9,color:"#217346",fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>📊 Excel (.xlsx)</button>
+              <button onClick={backup.emailExport}  style={{display:"flex",alignItems:"center",justifyContent:"center",gap:7,padding:"10px",background:T.teal+"18",border:`1px solid ${T.teal}45`,borderRadius:9,color:T.teal,fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>✉️ Email Backup</button>
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:6}}>
+              {[["transactions","📝 Transactions"],["assets","💎 Assets"],["liabilities","⚖️ Liabilities"]].map(([s,label])=>(
+                <button key={s} onClick={()=>backup.exportCSV(s)} style={{padding:"7px 4px",background:T.card,border:`1px solid ${T.border}`,borderRadius:8,color:T.sub,fontSize:10,fontWeight:600,cursor:"pointer",fontFamily:"inherit",lineHeight:1.4}}>
+                  {label}<br/><span style={{color:T.muted,fontSize:9}}>CSV</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* 4. Manual .fbsbak */}
+          <div style={{borderTop:`1px solid ${T.border}`,paddingTop:14}}>
+            <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
+              <div style={{width:28,height:28,background:T.accent+"18",borderRadius:8,display:"flex",alignItems:"center",justifyContent:"center",fontSize:14}}>🗂️</div>
+              <div>
+                <div style={{fontSize:13,fontWeight:700,color:T.text}}>Manual Backup File</div>
+                <div style={{fontSize:10,color:T.muted}}>Download or restore a .fbsbak file</div>
+              </div>
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+              <button onClick={backup.createBackup} style={{display:"flex",alignItems:"center",justifyContent:"center",gap:7,padding:"11px",background:T.accent+"18",border:`1px solid ${T.accent}45`,borderRadius:9,color:T.accent,fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>⬇️ Create Backup</button>
+              <button onClick={()=>fileInputRef.current?.click()} style={{display:"flex",alignItems:"center",justifyContent:"center",gap:7,padding:"11px",background:T.purple+"15",border:`1px solid ${T.purple}40`,borderRadius:9,color:T.purple,fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>⬆️ Restore Backup</button>
+            </div>
+            <input ref={fileInputRef} type="file" accept=".fbsbak,.json" style={{display:"none"}}
+              onChange={e=>{const f=e.target.files?.[0];if(f){backup.restoreBackup(f);}e.target.value="";}}/>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal show={showAbout} onClose={()=>setShowAbout(false)} title="" width={380} T={T}>
+        <div style={{textAlign:"center",padding:"4px 0 8px"}}>
+          <div style={{position:"relative",width:88,height:88,margin:"0 auto 18px"}}>
+            <div style={{width:88,height:88,background:`linear-gradient(145deg,${T.accent},${T.purple})`,borderRadius:24,display:"flex",alignItems:"center",justifyContent:"center",fontSize:40,color:"#fff",boxShadow:`0 8px 28px ${T.accent}55`}}>₿</div>
+            <div style={{position:"absolute",bottom:-4,right:-4,background:T.green,borderRadius:"50%",width:22,height:22,display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,color:"#fff",boxShadow:`0 2px 8px ${T.green}66`}}>✓</div>
+          </div>
+          <div style={{fontSize:24,fontWeight:800,color:T.text,letterSpacing:"-0.5px",marginBottom:3}}>Finance by Self</div>
+          <div style={{fontSize:11,color:T.muted,letterSpacing:"0.12em",textTransform:"uppercase",marginBottom:6}}>Personal Finance Manager</div>
+          <div style={{display:"inline-flex",alignItems:"center",gap:6,background:T.accent+"15",border:`1px solid ${T.accent}30`,borderRadius:20,padding:"4px 12px",marginBottom:24}}>
+            <span style={{fontSize:10,color:T.accent,fontWeight:700,letterSpacing:".06em"}}>VERSION 1.0.0</span>
+          </div>
+          <div style={{height:1,background:T.border,marginBottom:16}}/>
+          <div style={{display:"flex",flexDirection:"column",gap:8,marginBottom:16,textAlign:"left"}}>
+            {[
+              {icon:"👨‍💻",label:"Developed by",value:"Yasobalaji Ravichandren",mono:false},
+              {icon:"📧",label:"Contact",value:"Yasobalaji_R@hotmail.com",mono:true,link:"mailto:Yasobalaji_R@hotmail.com"},
+              {icon:"🔖",label:"Version",value:"1.0.0",mono:true},
+              {icon:"📅",label:"Released",value:"2026",mono:false},
+            ].map(row=>(
+              <div key={row.label} style={{display:"flex",alignItems:"center",gap:12,padding:"12px 14px",background:T.card2,border:`1px solid ${T.border}`,borderRadius:12}}>
+                <div style={{width:34,height:34,background:T.accent+"14",borderRadius:9,display:"flex",alignItems:"center",justifyContent:"center",fontSize:16,flexShrink:0}}>{row.icon}</div>
+                <div style={{flex:1,minWidth:0}}>
+                  <div style={{fontSize:10,color:T.muted,fontWeight:600,textTransform:"uppercase",letterSpacing:".07em",marginBottom:2}}>{row.label}</div>
+                  {row.link
+                    ? <a href={row.link} style={{fontSize:12,color:T.acL,fontWeight:600,fontFamily:"'JetBrains Mono',monospace",textDecoration:"none",wordBreak:"break-all"}}>{row.value}</a>
+                    : <div style={{fontSize:13,color:T.text,fontWeight:600,fontFamily:row.mono?"'JetBrains Mono',monospace":"inherit"}}>{row.value}</div>
+                  }
+                </div>
+              </div>
+            ))}
+          </div>
+          <div style={{background:`linear-gradient(135deg,${T.accent}18,${T.purple}12)`,border:`1px solid ${T.accent}25`,borderRadius:12,padding:"14px 16px"}}>
+            <div style={{fontSize:13,fontWeight:700,color:T.accent,marginBottom:4}}>© 2026 All Rights Reserved</div>
+            <div style={{fontSize:11,color:T.muted,lineHeight:1.6}}>
+              Finance by Self is an independent personal finance tool.<br/>
+              All data is stored securely on your device.
+            </div>
+          </div>
+          <div style={{display:"flex",gap:10,marginTop:16}}>
+            <a href="mailto:Yasobalaji_R@hotmail.com"
+              style={{flex:1,display:"flex",alignItems:"center",justifyContent:"center",gap:7,padding:"10px 0",background:T.accent+"18",border:`1px solid ${T.accent}40`,borderRadius:10,color:T.accent,fontSize:13,fontWeight:600,textDecoration:"none"}}>
+              ✉️ Contact
+            </a>
+            <button onClick={()=>setShowAbout(false)}
+              style={{flex:1,padding:"10px 0",background:T.card2,border:`1px solid ${T.border}`,borderRadius:10,color:T.sub,fontSize:13,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>
+              Close
+            </button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}
+
+/* ── DriveSetup — enter Client ID inside the app, then Sign in with Google ── */
+function DriveSetup({ drive, T }) {
+  const [cid,      setCid]      = useState(() => localStorage.getItem('fbs-gcid') || '');
+  const [showGuide,setShowGuide]= useState(false);
+  const [saved,    setSaved]    = useState(!!localStorage.getItem('fbs-gcid'));
+  const [cidErr,   setCidErr]   = useState('');
+
+  const saveCid = () => {
+    const v = cid.trim();
+    if (!v) { setCidErr('Paste your Client ID first.'); return; }
+    if (!v.endsWith('.apps.googleusercontent.com')) { setCidErr('Client ID should end with .apps.googleusercontent.com'); return; }
+    localStorage.setItem('fbs-gcid', v);
+    setCidErr(''); setSaved(true);
+  };
+
+  const ff = "-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif";
+
+  return (
+    <div>
+      {/* ── Client ID input ── */}
+      <div style={{background:T.card2,border:`1px solid ${T.border}`,borderRadius:12,padding:'14px',marginBottom:10}}>
+        <div style={{fontSize:12,fontWeight:700,color:T.text,marginBottom:6}}>🔑 Google OAuth Client ID</div>
+        <div style={{fontSize:11,color:T.muted,marginBottom:10,lineHeight:1.6}}>
+          Enter your Google Cloud OAuth 2.0 Client ID once — all users on this device can then sign in with their own Google account.
+        </div>
+        <div style={{display:'flex',gap:8,marginBottom:cidErr?6:0}}>
+          <input
+            value={cid}
+            onChange={e=>{setCid(e.target.value);setCidErr('');setSaved(false);}}
+            placeholder="xxxxxxxxxxxx.apps.googleusercontent.com"
+            style={{flex:1,background:T.card,border:`1px solid ${saved?T.green:T.border2}`,borderRadius:9,padding:'9px 12px',color:T.text,fontSize:11,fontFamily:"'JetBrains Mono',monospace",outline:'none',minWidth:0}}
+          />
+          <button onClick={saveCid}
+            style={{background:saved?T.green:T.accent,border:'none',color:'#fff',borderRadius:9,padding:'9px 14px',fontSize:12,fontWeight:700,cursor:'pointer',flexShrink:0,fontFamily:ff}}>
+            {saved?'✓ Saved':'Save'}
+          </button>
+        </div>
+        {cidErr&&<div style={{fontSize:11,color:T.red,marginTop:4}}>⚠ {cidErr}</div>}
+      </div>
+
+      {/* ── Sign in button (only if saved) ── */}
+      {saved && (
+        <button onClick={()=>drive.driveConnect(cid.trim())} disabled={drive.driveStatus==='connecting'}
+          style={{width:'100%',display:'flex',alignItems:'center',justifyContent:'center',gap:10,padding:'12px',background:'#fff',border:'none',borderRadius:11,cursor:'pointer',fontFamily:ff,fontSize:14,fontWeight:600,color:'#3c4043',boxShadow:'0 2px 8px rgba(0,0,0,.18)',opacity:drive.driveStatus==='connecting'?.7:1,marginBottom:8}}>
+          {drive.driveStatus==='connecting'
+            ? <span style={{fontSize:16}}>⏳</span>
+            : <svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.18 1.48-4.93 2.31-8.16 2.31-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>}
+          {drive.driveStatus==='connecting' ? 'Connecting…' : 'Sign in with Google'}
+        </button>
+      )}
+
+      {/* ── How to get a Client ID guide ── */}
+      <button onClick={()=>setShowGuide(g=>!g)}
+        style={{background:'none',border:'none',color:T.acL,fontSize:11,cursor:'pointer',padding:'4px 0',display:'flex',alignItems:'center',gap:5,fontFamily:ff,fontWeight:600,width:'100%'}}>
+        <span>{showGuide?'▾':'▸'}</span> How to get a free Google Client ID (2 min)
+      </button>
+      {showGuide&&(
+        <div style={{background:T.card2,border:`1px solid ${T.border}`,borderRadius:11,padding:'13px',marginTop:8,fontSize:11,color:T.dim,lineHeight:1.9}}>
+          {[
+            ['1','Go to','console.cloud.google.com','https://console.cloud.google.com'],
+            ['2','Enable the','Google Drive API','https://console.cloud.google.com/apis/library/drive.googleapis.com'],
+            ['3','Go to','APIs & Services → Credentials','https://console.cloud.google.com/apis/credentials'],
+            ['4','Click  Create Credentials → OAuth client ID → Web application','',''],
+            ['5','Under Authorised JavaScript origins  add your site URL (or http://localhost for local testing)','',''],
+            ['6','Copy the Client ID and paste it above','',''],
+          ].map(([n,t,link,url])=>(
+            <div key={n} style={{display:'flex',gap:8,marginBottom:2}}>
+              <span style={{background:T.accent+'22',color:T.accent,borderRadius:'50%',width:18,height:18,display:'flex',alignItems:'center',justifyContent:'center',fontSize:9,fontWeight:800,flexShrink:0,marginTop:1}}>{n}</span>
+              <span>{t}{' '}{link&&<a href={url} target="_blank" rel="noopener" style={{color:T.acL,fontWeight:700}}>{link}</a>}</span>
+            </div>
+          ))}
+          <div style={{marginTop:10,padding:'8px 11px',background:T.amber+'15',border:`1px solid ${T.amber}30`,borderRadius:8,color:T.amber,fontSize:10,lineHeight:1.6}}>
+            💡 In <strong>OAuth consent screen → Test users</strong>, add the Google accounts you want to use while the app is in testing mode.
+          </div>
+        </div>
+      )}
+      <div style={{marginTop:8,fontSize:10,color:T.muted,textAlign:'center',lineHeight:1.5}}>
+        🔒 Each user signs in with their own Google account — data is stored privately in their Drive only.
+      </div>
+    </div>
+  );
+}
+
+/* ─────────────────────────────────────────────────────────────
+   ONBOARDING DESIGN TOKENS (module-level so helpers can use them)
+───────────────────────────────────────────────────────────── */
+const OB = {
+  ff  : "-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif",
+  BG  : '#0D1117',
+  CARD: '#161B27',
+  BD  : 'rgba(255,255,255,0.08)',
+  FG  : '#E6EDF3',
+  MUT : '#4B5563',
+  SUB : '#8B949E',
+  ACC : '#4F46E5',
+  PRP : '#7C3AED',
+  GRN : '#3FB950',
+  RED : '#F85149',
+  AMB : '#D29922',
+};
+const OBsteps = ['reg_mobile','reg_otp','reg_email','reg_pass'];
+
+function OBLogo() {
+  return (
+    <div style={{textAlign:'center', marginBottom:22}}>
+      <div style={{width:62,height:62,background:`linear-gradient(145deg,${OB.ACC},${OB.PRP})`,borderRadius:18,display:'flex',alignItems:'center',justifyContent:'center',fontSize:28,color:'#fff',margin:'0 auto 12px',boxShadow:`0 10px 30px ${OB.ACC}55`}}>₿</div>
+      <div style={{fontSize:20,fontWeight:800,color:OB.FG,letterSpacing:'-0.4px'}}>Finance by Self</div>
+      <div style={{fontSize:9,color:OB.MUT,marginTop:3,letterSpacing:'.08em',textTransform:'uppercase'}}>Personal Finance Manager</div>
+    </div>
+  );
+}
+function OBField({label,icon,hint,children}) {
+  return (
+    <div style={{background:'#1C2333',border:`1px solid ${OB.BD}`,borderRadius:13,padding:'12px 16px',marginBottom:10}}>
+      <div style={{fontSize:9,color:OB.MUT,fontWeight:700,letterSpacing:'.09em',textTransform:'uppercase',marginBottom:5,display:'flex',alignItems:'center',gap:4}}>
+        {icon&&<span>{icon}</span>}{label}
+        {hint&&<span style={{marginLeft:'auto',color:'rgba(255,255,255,0.2)',fontSize:9,fontWeight:400}}>{hint}</span>}
+      </div>
+      {children}
+    </div>
+  );
+}
+function OBPBtn({onClick,disabled,children}) {
+  const bg = disabled ? '#1C2333' : `linear-gradient(135deg,${OB.ACC},${OB.PRP})`;
+  return (
+    <button onClick={onClick} disabled={disabled}
+      style={{width:'100%',background:bg,border:disabled?`1px solid ${OB.BD}`:'none',color:disabled?OB.MUT:OB.FG,borderRadius:12,padding:'13px 0',fontSize:14,fontWeight:700,cursor:disabled?'default':'pointer',fontFamily:OB.ff,marginTop:4,boxShadow:disabled?'none':`0 6px 20px ${OB.ACC}44`,transition:'all .2s'}}>
+      {children}
+    </button>
+  );
+}
+function OBBack({onClick}) {
+  return (
+    <button onClick={onClick} style={{background:'none',border:'none',color:OB.MUT,cursor:'pointer',fontSize:13,fontFamily:OB.ff,marginBottom:14,padding:0,display:'flex',alignItems:'center',gap:4}}>← Back</button>
+  );
+}
+function OBErr({msg}) {
+  if (!msg) return null;
+  return <div style={{background:`${OB.RED}18`,border:`1px solid ${OB.RED}35`,borderRadius:10,padding:'10px 13px',fontSize:12,color:OB.RED,marginBottom:10}}>⚠️ {msg}</div>;
+}
+function OBDots({cur}) {
+  const idx = OBsteps.indexOf(cur);
+  return (
+    <div style={{display:'flex',gap:5,justifyContent:'center',marginBottom:20}}>
+      {OBsteps.map((_,i) => <div key={i} style={{height:3,width:i===idx?20:8,borderRadius:99,background:i<=idx?OB.ACC:OB.BD,transition:'all .3s'}}/>)}
+    </div>
+  );
+}
+async function hashStr(s) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+const getUsers  = () => { try { return JSON.parse(localStorage.getItem('fbs-users')||'{}'); } catch { return {}; } };
+const saveUsers = u  => localStorage.setItem('fbs-users', JSON.stringify(u));
+
+/* ── Onboarding / Auth Screen ── */
+function OnboardingScreen({ onLogin }) {
+  /*
+    steps:
+      splash      → welcome / "already have account?"
+      reg_mobile  → name + mobile → send SMS OTP
+      reg_otp     → verify 6-digit code
+      reg_email   → enter email
+      reg_pass    → set password
+      reg_done    → success animation
+      login       → email + password (new device)
+      returning   → profile card, tap Continue
+  */
+  const [step, setStep] = useState(() => {
+    try { const s = JSON.parse(localStorage.getItem('fbs-auth')); return s?.email ? 'returning' : 'splash'; }
+    catch { return 'splash'; }
+  });
+  const [savedUser, setSavedUser] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('fbs-auth')) || null; } catch { return null; }
+  });
+
+  /* Registration fields */
+  const [name,         setName]        = useState('');
+  const [country,      setCountry]     = useState('');
+  const [dob,          setDob]         = useState('');
+  const [verifyMethod, setVerifyMethod]= useState('mobile'); // 'mobile' | 'email'
+  const [mobile,       setMobile]      = useState('');
+  const [email,        setEmail]       = useState('');
+  const [pass,         setPass]        = useState('');
+  const [pass2,        setPass2]       = useState('');
+  const [showPw,       setShowPw]      = useState(false);
+
+  /* OTP */
+  const [otp,     setOtp]     = useState(null);      // generated code
+  const [otpIn,   setOtpIn]   = useState(['','','','','','']);
+  const [otpErr,  setOtpErr]  = useState('');
+  const [otpShk,  setOtpShk]  = useState(false);
+  const [resend,  setResend]  = useState(0);         // epoch when resend allowed
+  const otpRef0 = useRef(); const otpRef1 = useRef(); const otpRef2 = useRef();
+  const otpRef3 = useRef(); const otpRef4 = useRef(); const otpRef5 = useRef();
+  const otpRefs = [otpRef0, otpRef1, otpRef2, otpRef3, otpRef4, otpRef5];
+
+  /* Login */
+  const [lEmail,   setLEmail]   = useState(() => localStorage.getItem('fbs-remember-email') || '');
+  const [lPass,    setLPass]    = useState('');
+  const [lShowPw,  setLShowPw]  = useState(false);
+  const [remember, setRemember] = useState(() => !!localStorage.getItem('fbs-remember-email'));
+
+  /* Reset password */
+  const [rstEmail, setRstEmail] = useState('');
+  const [rstOtp,   setRstOtp]   = useState(null);
+  const [rstOtpIn, setRstOtpIn] = useState(['','','','','','']);
+  const [rstPass,  setRstPass]  = useState('');
+  const [rstPass2, setRstPass2] = useState('');
+  const [rstShowPw,setRstShowPw]= useState(false);
+  const rstRef0=useRef();const rstRef1=useRef();const rstRef2=useRef();
+  const rstRef3=useRef();const rstRef4=useRef();const rstRef5=useRef();
+  const rstRefs=[rstRef0,rstRef1,rstRef2,rstRef3,rstRef4,rstRef5];
+
+  const [error,   setError]   = useState('');
+  const [loading, setLoading] = useState(false);
+  const [now,     setNow]     = useState(Date.now());
+  useEffect(() => { const t = setInterval(()=>setNow(Date.now()),1000); return ()=>clearInterval(t); }, []);
+
+  /* ── shared design tokens ── */
+  const ff   = OB.ff;
+  const BG   = OB.BG;
+  const CARD = OB.CARD;
+  const BD   = OB.BD;
+  const FG   = OB.FG;
+  const MUT  = OB.MUT;
+  const SUB  = OB.SUB;
+  const ACC  = OB.ACC;
+  const PRP  = OB.PRP;
+  const GRN  = OB.GRN;
+  const RED  = OB.RED;
+  const AMB  = OB.AMB;
+
+  const wrap = { minHeight:'100vh', background:BG, display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center', padding:'24px 16px', fontFamily:ff };
+  const card = { width:'100%', maxWidth:400, background:CARD, border:`1px solid ${BD}`, borderRadius:24, padding:28, boxShadow:'0 28px 80px rgba(0,0,0,0.7)' };
+  const foot = { marginTop:14, fontSize:10, color:'rgba(255,255,255,0.12)', textAlign:'center' };
+  const inp  = { background:'transparent', border:'none', outline:'none', width:'100%', color:FG, fontSize:15, fontFamily:ff, padding:0 };
+
+  /* ── GENERATE & SEND OTP via SMS or Email ── */
+  const genOTP = () => String(Math.floor(100000 + Math.random() * 900000));
+
+  const sendSmsOtp = (mob, code) => {
+    const msg = encodeURIComponent(`Finance by Self: Your verification code is ${code}. Valid 10 mins. Do not share.`);
+    window.open(`sms:${mob.replace(/\s/g,'')}?body=${msg}`, '_blank');
+  };
+  const sendEmailOtp = (em, code) => {
+    const subj = encodeURIComponent('Finance by Self — Verification Code');
+    const body = encodeURIComponent(`Hi,\n\nYour Finance by Self verification code is:\n\n    ${code}\n\nValid for 10 minutes. Do not share this code.\n\n— Finance by Self`);
+    window.location.href = `mailto:${em}?subject=${subj}&body=${body}`;
+  };
+
+  /* ── STEP 1: details — validate and send OTP ── */
+  const goToOtp = () => {
+    setError('');
+    if (!name.trim()) { setError('Please enter your full name.'); return; }
+    if (!country.trim()) { setError('Please select your country.'); return; }
+    if (!dob) { setError('Please enter your date of birth.'); return; }
+    const age = Math.floor((Date.now() - new Date(dob)) / 3.156e10);
+    if (age < 13) { setError('You must be at least 13 years old to register.'); return; }
+
+    if (verifyMethod === 'mobile') {
+      if (!mobile.trim()) { setError('Please enter your mobile number.'); return; }
+      if (!/^\+?[\d\s\-()]{8,15}$/.test(mobile.trim())) { setError('Enter a valid mobile number (e.g. +94 77 123 4567).'); return; }
+    } else {
+      const em = email.toLowerCase().trim();
+      if (!em) { setError('Please enter your email address.'); return; }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) { setError('Enter a valid email address.'); return; }
+      const users = getUsers();
+      if (users[em]) { setError('An account with this email already exists. Sign in instead.'); return; }
+    }
+
+    const code = genOTP();
+    setOtp(code); setOtpIn(['','','','','','']); setOtpErr('');
+    setResend(Date.now() + 60000);
+    if (verifyMethod === 'mobile') sendSmsOtp(mobile.trim(), code);
+    else sendEmailOtp(email.toLowerCase().trim(), code);
+    setStep('reg_otp');
+    setTimeout(() => otpRefs[0].current?.focus(), 120);
+  };
+
+  /* ── STEP: reg_otp — verify OTP ── */
+  const handleOtpKey = (i, e) => {
+    const v = e.target.value.replace(/\D/g,'').slice(-1);
+    const next = [...otpIn]; next[i] = v; setOtpIn(next);
+    if (v && i < 5) otpRefs[i+1].current?.focus();
+    if (!v && e.nativeEvent.inputType==='deleteContentBackward' && i>0) otpRefs[i-1].current?.focus();
+  };
+  const handleOtpPaste = e => {
+    const t = e.clipboardData.getData('text').replace(/\D/g,'').slice(0,6);
+    if (t.length===6) { setOtpIn(t.split('')); otpRefs[5].current?.focus(); }
+  };
+  const verifyOtp = () => {
+    const entered = otpIn.join('');
+    if (entered.length < 6) { setOtpErr('Enter all 6 digits.'); return; }
+    if (entered !== otp) {
+      setOtpErr('Incorrect code. Please try again.');
+      setOtpShk(true); setTimeout(()=>setOtpShk(false),500);
+      setOtpIn(['','','','','','']);
+      setTimeout(()=>otpRefs[0].current?.focus(),50);
+      return;
+    }
+    setOtpErr('');
+    // If verified via mobile → still need email; if via email → go straight to password
+    if (verifyMethod === 'mobile') setStep('reg_email');
+    else setStep('reg_pass');
+  };
+  const resendOtp = () => {
+    const code = genOTP(); setOtp(code);
+    setOtpIn(['','','','','','']); setOtpErr('');
+    setResend(Date.now() + 60000);
+    if (verifyMethod === 'mobile') sendSmsOtp(mobile.trim(), code);
+    else sendEmailOtp(email.toLowerCase().trim(), code);
+    setTimeout(()=>otpRefs[0].current?.focus(),80);
+  };
+  const secsLeft = resend ? Math.max(0, Math.ceil((resend-now)/1000)) : 0;
+
+  /* ── STEP: reg_email (only shown when mobile method used) ── */
+  const goToPass = () => {
+    setError('');
+    const em = email.toLowerCase().trim();
+    if (!em) { setError('Please enter your email address.'); return; }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) { setError('Enter a valid email address.'); return; }
+    const users = getUsers();
+    if (users[em]) { setError('An account with this email already exists. Please sign in.'); return; }
+    setStep('reg_pass');
+  };
+
+  /* ── STEP: reg_pass — set password + create account ── */
+  const createAccount = async () => {
+    setError('');
+    if (pass.length < 6) { setError('Password must be at least 6 characters.'); return; }
+    if (pass !== pass2) { setError('Passwords do not match.'); return; }
+    setLoading(true);
+    const em = email.toLowerCase().trim();
+    const hash = await hashStr(pass);
+    const user = {
+      name: name.trim(), country: country.trim(), dob,
+      mobile: mobile.trim(), email: em,
+      verifiedVia: verifyMethod,
+      joinedAt: new Date().toISOString(),
+    };
+    const users = getUsers();
+    users[em] = { ...user, hash };
+    saveUsers(users);
+    localStorage.setItem('fbs-auth', JSON.stringify(user));
+    setLoading(false);
+    setStep('reg_done');
+    setTimeout(() => onLogin(user), 2200);
+  };
+
+  /* ── LOGIN ── */
+  const doLogin = async () => {
+    setError('');
+    const em = lEmail.toLowerCase().trim();
+    if (!em || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) { setError('Enter a valid email address.'); return; }
+    if (!lPass) { setError('Enter your password.'); return; }
+    const users = getUsers();
+    const record = users[em];
+    if (!record) { setError('No account found with this email. Please register first.'); return; }
+    const hash = await hashStr(lPass);
+    if (hash !== record.hash) { setError('Incorrect password. Please try again.'); return; }
+    if (remember) localStorage.setItem('fbs-remember-email', em);
+    else localStorage.removeItem('fbs-remember-email');
+    const user = { name:record.name, mobile:record.mobile, email:em, country:record.country, dob:record.dob, joinedAt:record.joinedAt };
+    localStorage.setItem('fbs-auth', JSON.stringify(user));
+    onLogin(user);
+  };
+
+  /* ── RESET PASSWORD ── */
+  const sendReset = () => {
+    setError('');
+    const em = rstEmail.toLowerCase().trim();
+    if (!em || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) { setError('Enter a valid email address.'); return; }
+    const users = getUsers();
+    if (!users[em]) { setError('No account found with this email.'); return; }
+    const code = genOTP();
+    setRstOtp(code); setRstOtpIn(['','','','','','']);
+    setResend(Date.now() + 60000);
+    const subj = encodeURIComponent('Finance by Self — Password Reset Code');
+    const body = encodeURIComponent(`Your password reset code is:\n\n    ${code}\n\nValid for 10 minutes. If you did not request this, ignore this email.\n\n— Finance by Self`);
+    window.location.href = `mailto:${em}?subject=${subj}&body=${body}`;
+    setStep('reset_otp');
+    setTimeout(() => rstRefs[0].current?.focus(), 150);
+  };
+
+  const verifyRstOtp = () => {
+    const entered = rstOtpIn.join('');
+    if (entered.length < 6) { setError('Enter all 6 digits.'); return; }
+    if (entered !== rstOtp) {
+      setError('Incorrect code. Please try again.');
+      setRstOtpIn(['','','','','','']);
+      setTimeout(()=>rstRefs[0].current?.focus(),50);
+      return;
+    }
+    setError(''); setStep('reset_pass');
+  };
+
+  const doResetPass = async () => {
+    setError('');
+    if (rstPass.length < 6) { setError('Password must be at least 6 characters.'); return; }
+    if (rstPass !== rstPass2) { setError('Passwords do not match.'); return; }
+    const em = rstEmail.toLowerCase().trim();
+    const hash = await hashStr(rstPass);
+    const users = getUsers();
+    if (users[em]) { users[em].hash = hash; saveUsers(users); }
+    setStep('reset_done');
+    setTimeout(() => { setLEmail(em); setLPass(''); setStep('login'); }, 2200);
+  };
+
+  /* ════════════════ RENDERS ════════════════ */
+
+  /* ── SPLASH ── */
+  if (step === 'splash') return (
+    <div style={{...wrap, justifyContent:'space-between', paddingTop:80, paddingBottom:48}}>
+      <style>{`@keyframes floatB{0%,100%{transform:translateY(0)}50%{transform:translateY(-10px)}} @keyframes fadeUp{from{opacity:0;transform:translateY(18px)}to{opacity:1;transform:translateY(0)}}`}</style>
+      <div style={{textAlign:'center'}}>
+        <div style={{animation:'floatB 3s ease-in-out infinite', display:'inline-block', marginBottom:24}}>
+          <div style={{width:90,height:90,background:`linear-gradient(145deg,${ACC},${PRP})`,borderRadius:26,display:'flex',alignItems:'center',justifyContent:'center',fontSize:44,color:'#fff',boxShadow:`0 16px 48px ${ACC}66`}}>₿</div>
+        </div>
+        <div style={{fontSize:30,fontWeight:800,color:FG,letterSpacing:'-1px',marginBottom:6}}>Finance by Self</div>
+        <div style={{fontSize:12,color:MUT,letterSpacing:'.07em',textTransform:'uppercase',marginBottom:32}}>Personal Finance Manager</div>
+        {[['📝','Track every transaction'],['💎','Monitor assets & debts'],['☁️','Backup to Google Drive'],['🔐','Secure per-user data']].map(([ic,t])=>(
+          <div key={t} style={{display:'flex',alignItems:'center',gap:12,marginBottom:10,textAlign:'left'}}>
+            <div style={{width:34,height:34,background:`${ACC}20`,borderRadius:10,display:'flex',alignItems:'center',justifyContent:'center',fontSize:15,flexShrink:0}}>{ic}</div>
+            <div style={{fontSize:13,color:SUB}}>{t}</div>
+          </div>
+        ))}
+      </div>
+      <div style={{width:'100%',maxWidth:400,animation:'fadeUp .5s .3s both'}}>
+        <OBPBtn onClick={()=>setStep('reg_mobile')}>Get Started →</OBPBtn>
+        <button onClick={()=>setStep('login')}
+          style={{width:'100%',background:'none',border:`1px solid ${BD}`,color:MUT,borderRadius:12,padding:'12px 0',fontSize:13,fontWeight:600,cursor:'pointer',fontFamily:ff,marginTop:10}}>
+          I already have an account
+        </button>
+        <div style={{textAlign:'center',marginTop:14,fontSize:10,color:'rgba(255,255,255,0.1)'}}>Finance by Self v1.0.0 · © 2026 Yasobalaji Ravichandren</div>
+      </div>
+    </div>
+  );
+
+  /* ── RETURNING ── */
+  if (step === 'returning' && savedUser) return (
+    <div style={wrap}>
+      <div style={card}>
+        <OBLogo/>
+        <div style={{textAlign:'center',marginBottom:22}}>
+          <div style={{fontSize:10,color:MUT,fontWeight:700,letterSpacing:'.09em',textTransform:'uppercase',marginBottom:16}}>Welcome back 👋</div>
+          <div style={{width:76,height:76,borderRadius:'50%',background:`linear-gradient(135deg,${ACC},${PRP})`,display:'flex',alignItems:'center',justifyContent:'center',fontSize:30,color:'#fff',fontWeight:800,margin:'0 auto 12px',border:`3px solid ${ACC}`,boxShadow:`0 0 0 5px ${ACC}22`}}>
+            {(savedUser.name||'?').charAt(0).toUpperCase()}
+          </div>
+          <div style={{fontSize:20,fontWeight:700,color:FG,marginBottom:4}}>{savedUser.name}</div>
+          {savedUser.mobile&&<div style={{fontSize:12,color:MUT,marginBottom:6}}>📞 {savedUser.mobile}</div>}
+          <div style={{display:'inline-flex',alignItems:'center',gap:5,background:`${GRN}12`,border:`1px solid ${GRN}30`,borderRadius:20,padding:'5px 12px'}}>
+            <span style={{fontSize:12}}>✉️</span><span style={{fontSize:12,color:GRN,fontWeight:600}}>{savedUser.email}</span>
+            <span style={{fontSize:10,color:GRN,background:`${GRN}20`,borderRadius:99,padding:'1px 6px'}}>✓ Verified</span>
+          </div>
+        </div>
+        <OBPBtn onClick={()=>onLogin(savedUser)}>Continue →</OBPBtn>
+        <button onClick={()=>{localStorage.removeItem('fbs-auth');setSavedUser(null);setStep('splash');}}
+          style={{width:'100%',background:'none',border:`1px solid ${BD}`,color:MUT,borderRadius:10,padding:'10px 0',fontSize:12,cursor:'pointer',fontFamily:ff,marginTop:10}}>
+          Not you? Switch account
+        </button>
+      </div>
+      <div style={foot}>Finance by Self v1.0.0 · © 2026 Yasobalaji Ravichandren</div>
+    </div>
+  );
+
+  /* ── REG: MOBILE + NAME ── */
+  if (step === 'reg_mobile') return (
+    <div style={{...wrap, overflowY:'auto', paddingTop:32, paddingBottom:32, justifyContent:'flex-start'}}>
+      <div style={{...card, marginTop:'auto', marginBottom:'auto'}}>
+        <OBBack onClick={()=>{setStep("splash");setError("");setOtpErr("");}}/>
+        <OBLogo/>
+        <OBDots cur="reg_mobile"/>
+        <div style={{fontSize:16,fontWeight:700,color:FG,marginBottom:2}}>Create your account</div>
+        <div style={{fontSize:11,color:MUT,marginBottom:16}}>Tell us a bit about yourself</div>
+
+        {/* Full name */}
+        <OBField label="Full name" icon="👤">
+          <input value={name} onChange={e=>{setName(e.target.value);setError('');}}
+            placeholder="e.g. Yasobalaji Ravichandren" style={inp} autoFocus/>
+        </OBField>
+
+        {/* Country */}
+        <OBField label="Country" icon="🌍">
+          <select value={country} onChange={e=>{setCountry(e.target.value);setError('');}}
+            style={{...inp, cursor:'pointer', colorScheme:'dark'}}>
+            <option value="">Select your country…</option>
+            {["Afghanistan","Albania","Algeria","Argentina","Armenia","Australia","Austria","Azerbaijan","Bahrain","Bangladesh","Belarus","Belgium","Bolivia","Bosnia and Herzegovina","Brazil","Bulgaria","Cambodia","Cameroon","Canada","Chile","China","Colombia","Costa Rica","Croatia","Cuba","Czech Republic","Denmark","Dominican Republic","Ecuador","Egypt","El Salvador","Estonia","Ethiopia","Finland","France","Georgia","Germany","Ghana","Greece","Guatemala","Honduras","Hungary","India","Indonesia","Iran","Iraq","Ireland","Israel","Italy","Jamaica","Japan","Jordan","Kazakhstan","Kenya","Kuwait","Kyrgyzstan","Latvia","Lebanon","Libya","Lithuania","Luxembourg","Malaysia","Mexico","Moldova","Morocco","Myanmar","Nepal","Netherlands","New Zealand","Nigeria","North Korea","Norway","Oman","Pakistan","Panama","Paraguay","Peru","Philippines","Poland","Portugal","Qatar","Romania","Russia","Saudi Arabia","Senegal","Serbia","Singapore","Slovakia","Slovenia","South Africa","South Korea","Spain","Sri Lanka","Sudan","Sweden","Switzerland","Syria","Taiwan","Tajikistan","Tanzania","Thailand","Tunisia","Turkey","Turkmenistan","Uganda","Ukraine","United Arab Emirates","United Kingdom","United States","Uruguay","Uzbekistan","Venezuela","Vietnam","Yemen","Zimbabwe"].map(c=>(
+              <option key={c} value={c}>{c}</option>
+            ))}
+          </select>
+        </OBField>
+
+        {/* Date of birth */}
+        <OBField label="Date of birth" icon="🎂">
+          <input value={dob} onChange={e=>{setDob(e.target.value);setError('');}}
+            type="date" max={new Date(Date.now()-13*3.156e10).toISOString().slice(0,10)}
+            style={{...inp, colorScheme:'dark'}}/>
+        </OBField>
+
+        {/* Verification method */}
+        <OBField label="Verify identity via" icon="🔐">
+          <div style={{display:'flex',gap:8,marginTop:4}}>
+            {[['mobile','📱 Mobile SMS'],['email','✉️ Email']].map(([val,label])=>(
+              <button key={val} onClick={()=>{setVerifyMethod(val);setError('');}}
+                style={{flex:1,padding:'9px 6px',background:verifyMethod===val?`${ACC}25`:'transparent',border:`1.5px solid ${verifyMethod===val?ACC:BD}`,borderRadius:10,color:verifyMethod===val?ACC:MUT,fontSize:12,fontWeight:700,cursor:'pointer',fontFamily:ff,transition:'all .18s'}}>
+                {label}
+              </button>
+            ))}
+          </div>
+        </OBField>
+
+        {/* Mobile or Email input depending on method */}
+        {verifyMethod === 'mobile' ? (
+          <OBField label="Mobile number" icon="📱">
+            <input value={mobile} onChange={e=>{setMobile(e.target.value);setError('');}}
+              placeholder="+94 77 123 4567" type="tel" style={inp}/>
+          </OBField>
+        ) : (
+          <OBField label="Email address" icon="✉️">
+            {/* Provider logos */}
+            <div style={{display:'flex',gap:6,marginBottom:10,flexWrap:'wrap'}}>
+              {[
+                {name:'Gmail',    bg:'#EA4335', icon:'G',    domain:'@gmail.com'},
+                {name:'Outlook',  bg:'#0078D4', icon:'O',    domain:'@outlook.com'},
+                {name:'Yahoo',    bg:'#6001D2', icon:'Y!',   domain:'@yahoo.com'},
+                {name:'Apple',    bg:'#1C1C1E', icon:'',     domain:'@icloud.com'},
+                {name:'Hotmail',  bg:'#0078D4', icon:'H',    domain:'@hotmail.com'},
+                {name:'Other',    bg:'#4B5563', icon:'✉',    domain:''},
+              ].map(p=>(
+                <button key={p.name}
+                  onClick={()=>{
+                    if(p.domain&&!email.includes('@')) setEmail(prev=>prev+p.domain.slice(1));
+                  }}
+                  title={p.name + (p.domain?' ('+p.domain+')':'')}
+                  style={{display:'flex',alignItems:'center',gap:4,padding:'4px 8px',background:p.bg+'22',border:`1px solid ${p.bg}44`,borderRadius:7,cursor:'pointer',fontFamily:ff,fontSize:10,fontWeight:700,color:p.bg==='#1C1C1E'?'#aaa':p.bg}}>
+                  <span style={{fontSize:11}}>{p.icon}</span>
+                  <span>{p.name}</span>
+                </button>
+              ))}
+            </div>
+            <div style={{display:'flex',alignItems:'center',gap:8}}>
+              <input value={email} onChange={e=>{setEmail(e.target.value);setError('');}}
+                placeholder="you@gmail.com  /  you@outlook.com  /  any email"
+                type="email" style={{...inp,flex:1}}/>
+              {email&&/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)&&<span style={{color:'#3FB950',fontSize:14,flexShrink:0}}>✓</span>}
+            </div>
+            <div style={{fontSize:9,color:MUT,marginTop:6}}>Any email works — Gmail, Outlook, Yahoo, Apple, Hotmail…</div>
+          </OBField>
+        )}
+
+        <OBErr msg={error}/>
+        <OBPBtn onClick={goToOtp}>Send Verification Code →</OBPBtn>
+      </div>
+      <div style={foot}>Finance by Self v1.0.0 · © 2026 Yasobalaji Ravichandren</div>
+    </div>
+  );
+
+  /* ── REG: OTP VERIFY ── */
+  if (step === 'reg_otp') return (
+    <div style={wrap}>
+      <style>{`@keyframes shake{0%,100%{transform:translateX(0)}20%{transform:translateX(-7px)}40%{transform:translateX(7px)}60%{transform:translateX(-4px)}80%{transform:translateX(4px)}}`}</style>
+      <div style={card}>
+        <OBBack onClick={()=>{setStep("reg_mobile");setError("");setOtpErr("");}}/>
+        <OBLogo/>
+        <OBDots cur="reg_otp"/>
+        <div style={{textAlign:'center',marginBottom:20}}>
+          <div style={{fontSize:44,marginBottom:10}}>{verifyMethod==='mobile'?'📱':'📨'}</div>
+          <div style={{fontSize:16,fontWeight:700,color:FG,marginBottom:4}}>Enter verification code</div>
+          <div style={{fontSize:12,color:MUT,lineHeight:1.6}}>
+            {verifyMethod==='mobile'
+              ? <>Sent to <span style={{color:FG,fontWeight:600}}>{mobile}</span><br/>Check your SMS messages</>
+              : <>Sent to <span style={{color:FG,fontWeight:600}}>{email}</span><br/>Check your email inbox</>}
+          </div>
+        </div>
+        <div style={{display:'flex',gap:8,justifyContent:'center',marginBottom:14,transform:otpShk?'':'none',animation:otpShk?'shake .4s ease':'none'}}>
+          {otpIn.map((v,i)=>(
+            <input key={i} ref={otpRefs[i]} value={v} inputMode="numeric" maxLength={1}
+              onInput={e=>handleOtpKey(i,e)} onPaste={handleOtpPaste}
+              onKeyDown={e=>{if(e.key==='Backspace'&&!v&&i>0){e.preventDefault();otpRefs[i-1].current?.focus();}if(e.key==='Enter')verifyOtp();}}
+              style={{width:42,height:52,textAlign:'center',fontSize:22,fontWeight:700,background:v?`${ACC}22`:'#1C2333',border:`2px solid ${v?ACC:BD}`,borderRadius:12,color:FG,fontFamily:'monospace',outline:'none',caretColor:ACC,transition:'border .15s,background .15s'}}/>
+          ))}
+        </div>
+        {otpErr&&<div style={{background:`${RED}18`,border:`1px solid ${RED}35`,borderRadius:10,padding:'9px 13px',fontSize:12,color:RED,marginBottom:10,textAlign:'center'}}>⚠️ {otpErr}</div>}
+        <OBPBtn onClick={verifyOtp} disabled={otpIn.join('').length<6}>Verify Code ✓</OBPBtn>
+        <div style={{textAlign:'center',marginTop:14,fontSize:12,color:MUT}}>
+          Didn't receive it?{' '}
+          {secsLeft>0
+            ? <span style={{color:AMB}}>Resend in {secsLeft}s</span>
+            : <button onClick={resendOtp} style={{background:'none',border:'none',color:ACC,cursor:'pointer',fontWeight:700,fontSize:12,fontFamily:ff,textDecoration:'underline'}}>{verifyMethod==='mobile'?'Resend SMS':'Resend Email'}</button>}
+        </div>
+        <div style={{textAlign:'center',marginTop:6,fontSize:10,color:MUT}}>{verifyMethod==='mobile'?'Check if your SMS app opened with the code':'Check your spam folder if not received'}</div>
+      </div>
+      <div style={foot}>Finance by Self v1.0.0 · © 2026 Yasobalaji Ravichandren</div>
+    </div>
+  );
+
+  /* ── REG: EMAIL ── */
+  if (step === 'reg_email') return (
+    <div style={wrap}>
+      <div style={card}>
+        <OBBack onClick={()=>{setStep("reg_otp");setError("");setOtpErr("");}}/>
+        <OBLogo/>
+        <OBDots cur="reg_email"/>
+        <div style={{fontSize:16,fontWeight:700,color:FG,marginBottom:4}}>Your email address</div>
+        <div style={{fontSize:11,color:MUT,marginBottom:16}}>Used to sign in and sync your data across devices</div>
+        <OBField label="Email address" icon="✉️">
+          {/* Provider quick-fill */}
+          <div style={{display:'flex',gap:5,marginBottom:10,flexWrap:'wrap'}}>
+            {[
+              {name:'Gmail',   bg:'#EA4335', icon:'G',  domain:'@gmail.com'},
+              {name:'Outlook', bg:'#0078D4', icon:'O',  domain:'@outlook.com'},
+              {name:'Yahoo',   bg:'#6001D2', icon:'Y!', domain:'@yahoo.com'},
+              {name:'Apple',   bg:'#555',    icon:'',   domain:'@icloud.com'},
+              {name:'Hotmail', bg:'#0078D4', icon:'H',  domain:'@hotmail.com'},
+              {name:'Other',   bg:'#4B5563', icon:'✉',  domain:''},
+            ].map(p=>(
+              <button key={p.name}
+                onClick={()=>{ if(p.domain&&!email.includes('@')) setEmail(prev=>prev+p.domain.slice(1)); }}
+                title={p.name+(p.domain?' ('+p.domain+')':'')}
+                style={{display:'flex',alignItems:'center',gap:4,padding:'4px 8px',background:p.bg+'22',border:`1px solid ${p.bg}44`,borderRadius:7,cursor:'pointer',fontFamily:ff,fontSize:10,fontWeight:700,color:p.bg==='#555'?'#aaa':p.bg}}>
+                <span style={{fontSize:11}}>{p.icon}</span><span>{p.name}</span>
+              </button>
+            ))}
+          </div>
+          <div style={{display:'flex',alignItems:'center',gap:8}}>
+            <input value={email} onChange={e=>{setEmail(e.target.value);setError('');}}
+              placeholder="you@gmail.com / you@outlook.com / any email"
+              type="email" style={{...inp,flex:1}} autoFocus
+              onKeyDown={e=>e.key==='Enter'&&goToPass()}/>
+            {email&&/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)&&<span style={{color:'#3FB950',fontSize:14,flexShrink:0}}>✓</span>}
+          </div>
+          <div style={{fontSize:9,color:MUT,marginTop:6}}>Any email works — Gmail, Outlook, Yahoo, Apple, Hotmail…</div>
+        </OBField>
+        <OBErr msg={error}/>
+        <OBPBtn onClick={goToPass}>Continue →</OBPBtn>
+        <div style={{marginTop:11,padding:'10px 13px',background:`${ACC}0d`,border:`1px solid ${ACC}20`,borderRadius:10,fontSize:11,color:MUT,lineHeight:1.6,textAlign:'center'}}>
+          🔒 Your email is your unique account ID.<br/>Use the same email on any device to sync your data.
+        </div>
+      </div>
+      <div style={foot}>Finance by Self v1.0.0 · © 2026 Yasobalaji Ravichandren</div>
+    </div>
+  );
+
+  /* ── REG: SET PASSWORD ── */
+  if (step === 'reg_pass') return (
+    <div style={wrap}>
+      <div style={card}>
+        <OBBack onClick={()=>{setStep("reg_email");setError("");setOtpErr("");}}/>
+        <OBLogo/>
+        <OBDots cur="reg_pass"/>
+        <div style={{fontSize:16,fontWeight:700,color:FG,marginBottom:4}}>Set a password</div>
+        <div style={{fontSize:11,color:MUT,marginBottom:16}}>You'll use this to sign in on other devices</div>
+        <OBField label="Password" icon="🔒">
+          <div style={{display:'flex',alignItems:'center',gap:8}}>
+            <input value={pass} onChange={e=>{setPass(e.target.value);setError('');}}
+              placeholder="Min. 6 characters" type={showPw?'text':'password'} style={{...inp,flex:1}}
+              autoFocus onKeyDown={e=>e.key==='Enter'&&createAccount()}/>
+            <button onClick={()=>setShowPw(p=>!p)} style={{background:'none',border:'none',color:MUT,cursor:'pointer',fontSize:13,padding:0,flexShrink:0}}>{showPw?'🙈':'👁️'}</button>
+          </div>
+        </OBField>
+        <OBField label="Confirm password" icon="🔒">
+          <input value={pass2} onChange={e=>{setPass2(e.target.value);setError('');}}
+            placeholder="Re-enter password" type={showPw?'text':'password'} style={inp}
+            onKeyDown={e=>e.key==='Enter'&&createAccount()}/>
+        </OBField>
+        {pass2&&pass!==pass2&&<div style={{fontSize:11,color:RED,marginBottom:6,marginTop:-6}}>⚠ Passwords don't match</div>}
+        <OBErr msg={error}/>
+        <OBPBtn onClick={createAccount} disabled={loading||!pass||pass!==pass2}>
+          {loading?'Creating account…':'Create Account ✓'}
+        </OBPBtn>
+      </div>
+      <div style={foot}>Finance by Self v1.0.0 · © 2026 Yasobalaji Ravichandren</div>
+    </div>
+  );
+
+  /* ── REG DONE ── */
+  if (step === 'reg_done') return (
+    <div style={{...wrap,justifyContent:'center',textAlign:'center',gap:0}}>
+      <style>{`@keyframes pop{0%{transform:scale(.3);opacity:0}70%{transform:scale(1.15)}100%{transform:scale(1);opacity:1}} @keyframes fadeUp{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:translateY(0)}} @keyframes blink{0%,100%{opacity:1}50%{opacity:.3}}`}</style>
+      <div style={{fontSize:76,animation:'pop .55s cubic-bezier(.34,1.56,.64,1) both',marginBottom:20}}>🎉</div>
+      <div style={{fontSize:26,fontWeight:800,color:FG,marginBottom:8,animation:'fadeUp .4s .15s both'}}>Welcome, {name.trim().split(' ')[0]}!</div>
+      <div style={{fontSize:14,color:MUT,lineHeight:1.7,animation:'fadeUp .4s .25s both'}}>
+        Your account is ready.<br/>Mobile verified · Email saved · Password set
+      </div>
+      <div style={{display:'flex',justifyContent:'center',gap:7,marginTop:24,animation:'fadeUp .4s .4s both'}}>
+        {[0,1,2].map(i=><div key={i} style={{width:8,height:8,borderRadius:'50%',background:ACC,animation:`blink .9s ${i*.22}s ease-in-out infinite`}}/>)}
+      </div>
+    </div>
+  );
+
+  /* ── LOGIN ── */
+  if (step === 'login') return (
+    <div style={wrap}>
+      <div style={card}>
+        <OBBack onClick={()=>{setStep("splash");setError("");}}/>
+
+        {/* Header */}
+        <div style={{textAlign:'center',marginBottom:24}}>
+          <div style={{width:60,height:60,background:`linear-gradient(145deg,${ACC},${PRP})`,borderRadius:17,display:'flex',alignItems:'center',justifyContent:'center',fontSize:26,color:'#fff',margin:'0 auto 14px',boxShadow:`0 10px 28px ${ACC}55`}}>₿</div>
+          <div style={{fontSize:22,fontWeight:800,color:FG,letterSpacing:'-0.4px'}}>Welcome back</div>
+          <div style={{fontSize:12,color:MUT,marginTop:4}}>Sign in to your Finance by Self account</div>
+        </div>
+
+        {/* Email */}
+        <OBField label="Email address" icon="✉️">
+          <input value={lEmail} onChange={e=>{setLEmail(e.target.value);setError('');}}
+            placeholder="you@gmail.com / you@outlook.com / any email" type="email" style={inp} autoFocus
+            onKeyDown={e=>e.key==='Enter'&&document.getElementById('fbs-lpass')?.focus()}/>
+          <div style={{fontSize:9,color:MUT,marginTop:5}}>Gmail · Outlook · Yahoo · Apple · Hotmail · any email</div>
+        </OBField>
+
+        {/* Password */}
+        <OBField label="Password" icon="🔒">
+          <div style={{display:'flex',alignItems:'center',gap:8}}>
+            <input id="fbs-lpass" value={lPass} onChange={e=>{setLPass(e.target.value);setError('');}}
+              placeholder="Your password" type={lShowPw?'text':'password'} style={{...inp,flex:1}}
+              onKeyDown={e=>e.key==='Enter'&&doLogin()}/>
+            <button onClick={()=>setLShowPw(p=>!p)} style={{background:'none',border:'none',color:MUT,cursor:'pointer',fontSize:16,padding:0,flexShrink:0,lineHeight:1}}>{lShowPw?'🙈':'👁️'}</button>
+          </div>
+        </OBField>
+
+        {/* Remember me + Forgot password row */}
+        <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:14,marginTop:-2}}>
+          <label style={{display:'flex',alignItems:'center',gap:7,cursor:'pointer'}}>
+            <div onClick={()=>setRemember(r=>!r)}
+              style={{width:36,height:20,background:remember?ACC:'#1C2333',border:`1.5px solid ${remember?ACC:BD}`,borderRadius:99,position:'relative',transition:'all .2s',cursor:'pointer',flexShrink:0}}>
+              <div style={{width:14,height:14,background:'#fff',borderRadius:'50%',position:'absolute',top:2,left:remember?18:2,transition:'left .2s',boxShadow:'0 1px 4px rgba(0,0,0,.4)'}}/>
+            </div>
+            <span style={{fontSize:12,color:MUT,userSelect:'none'}}>Remember me</span>
+          </label>
+          <button onClick={()=>{setStep('reset_email');setRstEmail(lEmail);setError('');}}
+            style={{background:'none',border:'none',color:ACC,cursor:'pointer',fontSize:12,fontWeight:600,fontFamily:ff,padding:0}}>
+            Forgot password?
+          </button>
+        </div>
+
+        <OBErr msg={error}/>
+        <OBPBtn onClick={doLogin}>Sign In →</OBPBtn>
+
+        {/* Divider */}
+        <div style={{display:'flex',alignItems:'center',gap:10,margin:'18px 0'}}>
+          <div style={{flex:1,height:1,background:BD}}/>
+          <span style={{fontSize:11,color:MUT}}>or</span>
+          <div style={{flex:1,height:1,background:BD}}/>
+        </div>
+
+        {/* Create account */}
+        <button onClick={()=>{setStep('reg_mobile');setError('');}}
+          style={{width:'100%',background:'transparent',border:`1.5px solid ${ACC}`,color:ACC,borderRadius:12,padding:'12px 0',fontSize:14,fontWeight:700,cursor:'pointer',fontFamily:ff,transition:'all .2s'}}>
+          Create New Account
+        </button>
+
+        <div style={{marginTop:11,padding:'10px 13px',background:`${ACC}0d`,border:`1px solid ${ACC}20`,borderRadius:10,fontSize:11,color:MUT,lineHeight:1.7,textAlign:'center'}}>
+          ☁️ On a new device? Sign in then go to <strong style={{color:SUB}}>Backup → Google Drive</strong> to sync your data.
+        </div>
+      </div>
+      <div style={foot}>Finance by Self v1.0.0 · © 2026 Yasobalaji Ravichandren</div>
+    </div>
+  );
+
+  /* ── RESET: enter email ── */
+  if (step === 'reset_email') return (
+    <div style={wrap}>
+      <div style={card}>
+        <OBBack onClick={()=>{setStep("login");setError("");}}/>
+        <div style={{textAlign:'center',marginBottom:24}}>
+          <div style={{fontSize:48,marginBottom:12}}>🔑</div>
+          <div style={{fontSize:18,fontWeight:700,color:FG,marginBottom:4}}>Reset Password</div>
+          <div style={{fontSize:12,color:MUT,lineHeight:1.6}}>Enter the email address linked to your account.<br/>We'll send a reset code.</div>
+        </div>
+        <OBField label="Email address" icon="✉️">
+          <input value={rstEmail} onChange={e=>{setRstEmail(e.target.value);setError('');}}
+            placeholder="you@example.com" type="email" style={inp} autoFocus
+            onKeyDown={e=>e.key==='Enter'&&sendReset()}/>
+        </OBField>
+        <OBErr msg={error}/>
+        <OBPBtn onClick={sendReset}>Send Reset Code →</OBPBtn>
+      </div>
+      <div style={foot}>Finance by Self v1.0.0 · © 2026 Yasobalaji Ravichandren</div>
+    </div>
+  );
+
+  /* ── RESET: OTP verify ── */
+  if (step === 'reset_otp') return (
+    <div style={wrap}>
+      <div style={card}>
+        <OBBack onClick={()=>{setStep("reset_email");setError("");}}/>
+        <div style={{textAlign:'center',marginBottom:20}}>
+          <div style={{fontSize:44,marginBottom:10}}>📨</div>
+          <div style={{fontSize:16,fontWeight:700,color:FG,marginBottom:4}}>Enter reset code</div>
+          <div style={{fontSize:12,color:MUT,lineHeight:1.6}}>Sent to <span style={{color:FG,fontWeight:600}}>{rstEmail}</span><br/>Check your email inbox</div>
+        </div>
+        <div style={{display:'flex',gap:8,justifyContent:'center',marginBottom:14}}>
+          {rstOtpIn.map((v,i)=>(
+            <input key={i} ref={rstRefs[i]} value={v} inputMode="numeric" maxLength={1}
+              onInput={e=>{
+                const nv=e.target.value.replace(/\D/g,'').slice(-1);
+                const next=[...rstOtpIn]; next[i]=nv; setRstOtpIn(next);
+                if(nv&&i<5) rstRefs[i+1].current?.focus();
+                if(!nv&&e.nativeEvent.inputType==='deleteContentBackward'&&i>0) rstRefs[i-1].current?.focus();
+              }}
+              onPaste={e=>{const t=e.clipboardData.getData('text').replace(/\D/g,'').slice(0,6);if(t.length===6){setRstOtpIn(t.split(''));rstRefs[5].current?.focus();}}}
+              onKeyDown={e=>{if(e.key==='Backspace'&&!v&&i>0){e.preventDefault();rstRefs[i-1].current?.focus();}if(e.key==='Enter')verifyRstOtp();}}
+              style={{width:42,height:52,textAlign:'center',fontSize:22,fontWeight:700,background:v?`${ACC}22`:'#1C2333',border:`2px solid ${v?ACC:BD}`,borderRadius:12,color:FG,fontFamily:'monospace',outline:'none',caretColor:ACC,transition:'border .15s,background .15s'}}/>
+          ))}
+        </div>
+        <OBErr msg={error}/>
+        <OBPBtn onClick={verifyRstOtp} disabled={rstOtpIn.join('').length<6}>Verify Code ✓</OBPBtn>
+        <div style={{textAlign:'center',marginTop:12,fontSize:12,color:MUT}}>
+          Didn't receive it?{' '}
+          {secsLeft>0
+            ? <span style={{color:AMB}}>Resend in {secsLeft}s</span>
+            : <button onClick={sendReset} style={{background:'none',border:'none',color:ACC,cursor:'pointer',fontWeight:700,fontSize:12,fontFamily:ff,textDecoration:'underline'}}>Resend</button>}
+        </div>
+      </div>
+      <div style={foot}>Finance by Self v1.0.0 · © 2026 Yasobalaji Ravichandren</div>
+    </div>
+  );
+
+  /* ── RESET: new password ── */
+  if (step === 'reset_pass') return (
+    <div style={wrap}>
+      <div style={card}>
+        <OBLogo/>
+        <div style={{fontSize:16,fontWeight:700,color:FG,marginBottom:4}}>Set new password</div>
+        <div style={{fontSize:11,color:MUT,marginBottom:16}}>Choose a strong password for your account</div>
+        <OBField label="New password" icon="🔒">
+          <div style={{display:'flex',alignItems:'center',gap:8}}>
+            <input value={rstPass} onChange={e=>{setRstPass(e.target.value);setError('');}}
+              placeholder="Min. 6 characters" type={rstShowPw?'text':'password'} style={{...inp,flex:1}} autoFocus
+              onKeyDown={e=>e.key==='Enter'&&doResetPass()}/>
+            <button onClick={()=>setRstShowPw(p=>!p)} style={{background:'none',border:'none',color:MUT,cursor:'pointer',fontSize:16,padding:0,flexShrink:0}}>
+              {rstShowPw?'🙈':'👁️'}
+            </button>
+          </div>
+        </OBField>
+        <OBField label="Confirm new password" icon="🔒">
+          <input value={rstPass2} onChange={e=>{setRstPass2(e.target.value);setError('');}}
+            placeholder="Re-enter password" type={rstShowPw?'text':'password'} style={inp}
+            onKeyDown={e=>e.key==='Enter'&&doResetPass()}/>
+        </OBField>
+        {rstPass2&&rstPass!==rstPass2&&<div style={{fontSize:11,color:RED,marginBottom:6,marginTop:-4}}>⚠ Passwords don't match</div>}
+        <OBErr msg={error}/>
+        <OBPBtn onClick={doResetPass} disabled={!rstPass||rstPass!==rstPass2}>Save New Password ✓</OBPBtn>
+      </div>
+      <div style={foot}>Finance by Self v1.0.0 · © 2026 Yasobalaji Ravichandren</div>
+    </div>
+  );
+
+  /* ── RESET DONE ── */
+  if (step === 'reset_done') return (
+    <div style={{...wrap,textAlign:'center'}}>
+      <style>{`@keyframes pop{0%{transform:scale(.3);opacity:0}70%{transform:scale(1.15)}100%{transform:scale(1);opacity:1}} @keyframes fadeUp{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:translateY(0)}}`}</style>
+      <div style={{fontSize:72,animation:'pop .5s cubic-bezier(.34,1.56,.64,1) both',marginBottom:20}}>✅</div>
+      <div style={{fontSize:22,fontWeight:800,color:FG,marginBottom:8,animation:'fadeUp .4s .15s both'}}>Password Reset!</div>
+      <div style={{fontSize:13,color:MUT,lineHeight:1.7,animation:'fadeUp .4s .25s both'}}>Your password has been updated.<br/>Taking you back to sign in…</div>
+    </div>
+  );
+}
+
+/* ── Root wrapper ── */
+function Root() {
+  const [dark, setDark] = useState(false);
+  const [user, setUser] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('fbs-auth')) || null; } catch { return null; }
+  });
+  const handleLogout = () => { localStorage.removeItem('fbs-auth'); setUser(null); };
+  if (!user) return <OnboardingScreen onLogin={setUser} />;
+  return <App dark={dark} setDark={setDark} user={user} onLogout={handleLogout} />;
+}
+
+
+    // Mount the app
+    const container = document.getElementById('root');
+    const reactRoot = ReactDOM.createRoot(container);
+    reactRoot.render(<Root />);
+  </script>
+
+  <!-- PWA Service Worker Registration -->
+  <script>
+    if ('serviceWorker' in navigator) {
+      // Inline service worker as a blob to avoid needing a separate file
+      const swCode = `
+        const CACHE = 'fbs-v1';
+        const ASSETS = [self.location.href];
+        self.addEventListener('install', e => {
+          e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)));
+          self.skipWaiting();
+        });
+        self.addEventListener('activate', e => {
+          e.waitUntil(caches.keys().then(keys =>
+            Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)))
+          ));
+          self.clients.claim();
+        });
+        self.addEventListener('fetch', e => {
+          e.respondWith(
+            caches.match(e.request).then(r => r || fetch(e.request).catch(() => caches.match(e.request)))
+          );
+        });
+      `;
+      const blob = new Blob([swCode], { type: 'application/javascript' });
+      const swUrl = URL.createObjectURL(blob);
+      navigator.serviceWorker.register(swUrl).catch(() => {});
+    }
+
+    // PWA Install prompt
+    let deferredPrompt = null;
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredPrompt = e;
+      // Show a floating install banner after 3 seconds
+      setTimeout(() => {
+        if (!deferredPrompt) return;
+        const banner = document.createElement('div');
+        banner.id = 'pwa-banner';
+        banner.innerHTML = `
+          <div style="position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:9999;background:#4F46E5;color:#fff;border-radius:16px;padding:14px 20px;display:flex;align-items:center;gap:14px;box-shadow:0 8px 32px rgba(79,70,229,0.5);max-width:340px;width:calc(100%-48px);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">
+            <div style="font-size:28px;flex-shrink:0;">📲</div>
+            <div style="flex:1">
+              <div style="font-weight:700;font-size:13px;margin-bottom:2px">Install Finance by Self</div>
+              <div style="font-size:11px;opacity:.8">Add to home screen for app-like experience</div>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:5px;flex-shrink:0">
+              <button id="pwa-install" style="background:#fff;color:#4F46E5;border:none;border-radius:8px;padding:6px 12px;font-size:12px;font-weight:700;cursor:pointer;">Install</button>
+              <button id="pwa-dismiss" style="background:rgba(255,255,255,0.2);color:#fff;border:none;border-radius:8px;padding:6px 12px;font-size:11px;cursor:pointer;">Not now</button>
+            </div>
+          </div>`;
+        document.body.appendChild(banner);
+        document.getElementById('pwa-install').onclick = async () => {
+          banner.remove(); deferredPrompt.prompt();
+          const { outcome } = await deferredPrompt.userChoice;
+          deferredPrompt = null;
+        };
+        document.getElementById('pwa-dismiss').onclick = () => banner.remove();
+      }, 3000);
+    });
+  </script>
+</body>
+</html>
